@@ -22,7 +22,7 @@ from freefall.brain.base import (
 from freefall.client import FreefallClient
 from freefall.fastpath import match_fast_path, split_leading_open_app
 from freefall.guardrails import GuardrailDecision, evaluate_action
-from freefall.protocol import AXSnapshot, CapturedFrame, FreefallError, FreefallRPCError
+from freefall.protocol import AXElement, AXSnapshot, CapturedFrame, FreefallError, FreefallRPCError
 
 ConfirmCallback = Callable[[Action, GuardrailDecision], Awaitable[bool]]
 YieldCallback = Callable[[str], Awaitable[bool]]
@@ -70,15 +70,23 @@ class AgentResult:
     history: tuple[StepRecord, ...] = field(default_factory=tuple)
 
 
+def _find_ax_element(ax_snapshot: AXSnapshot | None, element_id: int | None) -> AXElement | None:
+    if ax_snapshot is None or element_id is None:
+        return None
+    for el in ax_snapshot.elements:
+        if el.id == element_id:
+            return el
+    return None
+
+
 def _describe_action(action: Action, ax_snapshot: AXSnapshot | None) -> str:
     """Formats an executed action for step history, enriching `ax_press` with its element label."""
-    if action.kind == "ax_press" and action.element_id is not None and ax_snapshot is not None:
-        for el in ax_snapshot.elements:
-            if el.id == action.element_id:
-                label = (el.display_label or "").replace("\n", " ").strip()
-                if label:
-                    return f'ax_press(#{action.element_id} "{label[:40]}")'
-                break
+    if action.kind == "ax_press" and action.element_id is not None:
+        el = _find_ax_element(ax_snapshot, action.element_id)
+        if el is not None:
+            label = (el.display_label or "").replace("\n", " ").strip()
+            if label:
+                return f'ax_press(#{action.element_id} "{label[:40]}")'
     return action.summary()
 
 
@@ -552,7 +560,7 @@ class FreefallAgent:
             executed: list[str] = []
             batch_outcome = "ok"
 
-            for action in turn.actions:
+            for idx, action in enumerate(turn.actions):
                 if self._stop_event.is_set() or self._safety_state == "stopped":
                     return AgentResult(
                         status="stopped",
@@ -591,9 +599,45 @@ class FreefallAgent:
                         )
 
                 try:
-                    await self._dispatch_action(action)
-                    last_action_key = act_key
-                    executed.append(_describe_action(action, ax_snapshot))
+                    elem = _find_ax_element(ax_snapshot, action.element_id) if action.kind == "ax_press" else None
+                    if (
+                        action.kind == "ax_press"
+                        and elem is not None
+                        and elem.frame.width > 0
+                        and elem.frame.height > 0
+                        and "AXPress" not in elem.actions
+                    ):
+                        await self._dispatch_action(
+                            Action(kind="click", x=elem.frame.center_x, y=elem.frame.center_y)
+                        )
+                        last_action_key = act_key
+                        label = (elem.display_label or "").replace("\n", " ").strip()
+                        executed.append(f'click(#{elem.id} "{label[:40]}")' if label else f"click(#{elem.id})")
+                    else:
+                        try:
+                            await self._dispatch_action(action)
+                            last_action_key = act_key
+                            executed.append(_describe_action(action, ax_snapshot))
+                        except FreefallRPCError as exc:
+                            if (
+                                exc.code == "AX_FAILED"
+                                and action.kind == "ax_press"
+                                and elem is not None
+                                and elem.frame.width > 0
+                                and elem.frame.height > 0
+                            ):
+                                await self.client.click(elem.frame.center_x, elem.frame.center_y)
+                                last_action_key = act_key
+                                executed.append(f"click-fallback(#{elem.id})")
+                            else:
+                                raise
+
+                    if (
+                        idx + 1 < len(turn.actions)
+                        and action.kind in ("click", "double_click", "ax_press", "key")
+                        and self.config.settle_delay_s > 0
+                    ):
+                        await asyncio.sleep(0.15)
                 except FreefallRPCError as exc:
                     if exc.is_yielded:
                         self._safety_state = "yielded"

@@ -36,6 +36,7 @@ from freefall.protocol import (
     AXSnapshot,
     CapturedFrame,
     DisplayGeometry,
+    FreefallRPCError,
 )
 
 
@@ -880,3 +881,115 @@ async def test_ax_press_history_includes_element_label() -> None:
     assert client.pressed == [1]
     assert len(brain.observations) == 2
     assert brain.observations[1].history[0].actions == ('ax_press(#1 "Save")',)
+
+
+async def test_ax_press_non_pressable_and_ax_failed_fallback_to_click_and_type() -> None:
+    text_area = AXElement(
+        id=24,
+        role="AXTextArea",
+        subrole=None,
+        title=None,
+        description="Note Body",
+        value="",
+        frame=AXRect(x=400.0, y=200.0, width=500.0, height=400.0),
+        enabled=True,
+        focused=False,
+        actions=(),
+    )
+    pressable_elem = AXElement(
+        id=25,
+        role="AXGroup",
+        subrole=None,
+        title="Editor",
+        description=None,
+        value=None,
+        frame=AXRect(x=500.0, y=300.0, width=200.0, height=100.0),
+        enabled=True,
+        focused=False,
+        actions=("AXPress",),
+    )
+
+    class _FallbackStubClient:
+        def __init__(self) -> None:
+            self.events_log: list[tuple[Any, ...]] = []
+
+        async def configure_capture(self, **kwargs: Any) -> dict[str, Any]:
+            return {}
+
+        async def resume(self) -> dict[str, Any]:
+            return {"state": "ready", "eventTapActive": False}
+
+        async def set_overlay_mode(self, mode: str, *, message: str | None = None) -> None:
+            pass
+
+        async def clear_annotations(self) -> None:
+            pass
+
+        async def snapshot(self, *, include_image: bool = True) -> CapturedFrame:
+            return _sample_frame(dhash="1111111111111111")
+
+        async def ax_snapshot(self, **kwargs: Any) -> AXSnapshot:
+            return _sample_ax(elements=(text_area, pressable_elem))
+
+        async def ax_element_at(self, x: float, y: float) -> AXElement | None:
+            return None
+
+        async def ax_press(self, element_id: int) -> None:
+            self.events_log.append(("ax_press", element_id))
+            raise FreefallRPCError("AX_FAILED", "AXPress failed on element")
+
+        async def click(self, x: float, y: float, **kwargs: Any) -> None:
+            self.events_log.append(("click", x, y))
+
+        async def type_text(self, text: str, **kwargs: Any) -> None:
+            self.events_log.append(("type", text))
+
+        async def events(self):
+            if False:
+                yield None
+
+    # 1. Non-pressable element ("AXPress" not in actions) clicks center pre-emptively and types
+    client1 = _FallbackStubClient()
+    brain1 = MockBrain(
+        [
+            PlanTurn(
+                explanation="Focus note and type hello.",
+                actions=(
+                    Action(kind="ax_press", element_id=24),
+                    Action(kind="type", text="hello"),
+                ),
+                done=True,
+            )
+        ]
+    )
+    res1 = await FreefallAgent(
+        client1,  # type: ignore[arg-type]
+        brain1,
+        AgentConfig(max_steps=3, settle_delay_s=0.0, enable_fast_path=False),
+    ).run("write hello")
+    assert res1.status == "completed"
+    assert client1.events_log == [("click", 650.0, 400.0), ("type", "hello")]
+    assert res1.history[0].actions == ('click(#24 "Note Body")', 'type("hello")')
+
+    # 2. AX_FAILED from ax_press falls back to click(center) and continues batch to type
+    client2 = _FallbackStubClient()
+    brain2 = MockBrain(
+        [
+            PlanTurn(
+                explanation="Focus editor and type hello.",
+                actions=(
+                    Action(kind="ax_press", element_id=25),
+                    Action(kind="type", text="hello"),
+                ),
+                done=True,
+            )
+        ]
+    )
+    res2 = await FreefallAgent(
+        client2,  # type: ignore[arg-type]
+        brain2,
+        AgentConfig(max_steps=3, settle_delay_s=0.0, enable_fast_path=False),
+    ).run("write hello")
+    assert res2.status == "completed"
+    assert client2.events_log == [("ax_press", 25), ("click", 600.0, 350.0), ("type", "hello")]
+    assert res2.history[0].actions == ("click-fallback(#25)", 'type("hello")')
