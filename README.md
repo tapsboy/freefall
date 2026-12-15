@@ -1,0 +1,134 @@
+# freefall
+
+**A local-first, open-weights real-time desktop agent for macOS (Apple Silicon), inspired by OpenAI Skydive.**
+
+> **Project Status:** Pre-Phase 1 (Architecture & Design). This repository is being built incrementally in public-ready vertical slices. Docs and diagrams will evolve as we learn and ship each phase.
+
+---
+
+## Intent & Philosophy
+
+Cloud computer-use agents have shown that real-time audio-visual desktop control is possible—but they require streaming your entire desktop and microphone to remote servers and locking into proprietary models.
+
+`freefall` is an **open-source showcase** exploring how close we can get **100% locally on Apple Silicon using open-weight models**:
+
+* **Privacy by Default:** Your screen, accessibility tree, and microphone never leave your Mac. Native `ScreenCaptureKit` filtering also lets you exclude sensitive apps (e.g., password managers, Messages) from capture entirely.
+* **Collaborative UX, Not Just Blind Clicking:** Inspired by Skydive's on-screen annotations, `freefall` treats its transparent HUD as a first-class drawing canvas (`circle`, `arrow`, `highlight`, `label`). This unlocks a zero-risk **Coach Mode** (visual guidance without touching your cursor) alongside autonomous control.
+* **Human-First Safety:** You are always in charge. Moving your physical mouse or clicking immediately **yields** control back to you while the agent keeps watching; pressing `Esc` twice triggers an instant **hard stop**. High-consequence actions (*Delete*, *Send*, *Pay*, terminal `rm`/`sudo`) pause for confirmation.
+* **Model-Agnostic & Future-Proof:** Today's local open-weight models are a step behind frontier cloud models in speed—and that's okay. `freefall` isolates all macOS integration from a pluggable Python `Brain` interface so that as stronger local VLMs, native Omni models, and Apple MLX/Metal improvements arrive, upgrading is a one-flag swap.
+* **Approachable & Hackable:** Designed so developers don't need deep macOS app-development expertise to contribute. The native sidecar is a small, readable Swift Package (`swift build`, no Xcode project required) paired with a clean `uv`-managed Python orchestrator.
+
+---
+
+## Proposed Architecture
+
+`freefall` splits responsibilities cleanly across two processes communicating over a local **Unix Domain Socket (UDS)**:
+
+1. **`freefall-core` (Swift Sidecar):** Owns all macOS-native APIs (`ScreenCaptureKit`, `AXUIElement`, `CGEvent`, `CGEventTap`, and the transparent `NSWindow` HUD). Runs persistently so macOS permissions stay warm while you iterate rapidly on Python.
+2. **`freefall` (Python Orchestrator):** Owns the async perceive → plan → guardrail → act/annotate loop, swappable MLX model backends, and (in Phase 3) an isolated full-duplex voice worker.
+
+```mermaid
+flowchart TB
+    subgraph macOS["macOS Desktop"]
+        Apps["Applications & Windows"]
+        HID["Physical Mouse & Keyboard"]
+    end
+
+    subgraph Core["freefall-core (Native Swift Sidecar)"]
+        SC["Capture.swift\nScreenCaptureKit (GPU downscale, dHash)\nExcludes HUD + private apps"]
+        AX["Accessibility.swift\nPruned AXUIElement tree\n+ Electron a11y support"]
+        Input["Input.swift\nCGEvent injection (tagged)\nCGEventTap: Yield / 2x Esc Stop"]
+        HUD["Overlay.swift\nClick-through NSWindow\nEdge glow + circle/arrow/label"]
+        IPC["Server.swift\nUnix Domain Socket (JSON-RPC)"]
+    end
+
+    subgraph Py["freefall (Python Orchestrator)"]
+        Client["client.py\nAsync UDS Client"]
+        Loop["agent.py\nPerceive -> Plan/Batch -> Act/Annotate"]
+        Guard["Guardrails\nAX + Model risk check\nConfirm destructive actions"]
+        Brain["brain/\nSwappable Open-Weight Backend\n(mlx-vlm, future Qwen3-Omni)"]
+        Voice["voice.py (Phase 3)\nIsolated Voice Worker\nVAD + ASR + TTS / Barge-in"]
+    end
+
+    Apps -->|"Live frames"| SC
+    Apps -->|"UI hierarchy"| AX
+    HID -->|"Hardware events"| Input
+    Input -->|"Synthetic input"| Apps
+    HUD -.->|"Visual overlay"| Apps
+
+    SC --> IPC
+    AX --> IPC
+    Input <--> IPC
+    HUD <-- IPC
+
+    IPC <-->|"Local Unix Socket\n(JSON-RPC + downscaled frames)"| Client
+    Client <--> Loop
+    Loop <--> Brain
+    Loop --> Guard
+    Guard --> Client
+    Voice <-->|"Transcripts & Barge-in"| Loop
+```
+
+### Key Design Choices
+* **Why Swift + Python instead of PyObjC?** Fighting the GIL and AppKit `RunLoop` from Python makes `ScreenCaptureKit`, `CGEventTap`, and `NSWindow` brittle. Putting ~6 focused Swift files in `core/` keeps macOS APIs rock-solid and leaves Python free for AI orchestration.
+* **Normalized Coordinates at the Boundary:** macOS mixes backing pixels (`SCStream`), top-left logical points (`AXUIElement`/`CGEvent`), and bottom-left logical points (`NSWindow`). `freefall-core` handles all conversions so Python works in one canonical coordinate space.
+* **HUD Self-Exclusion:** `SCContentFilter` always excludes `freefall-core`'s own windows so HUD animations and annotations never trigger false frame diffs or confuse the vision model.
+* **No Premature Complexity:** We rely on `ScreenCaptureKit`'s built-in GPU downscaling (no custom Metal shaders), simple UDS framing (no complex POSIX `shm` ring buffers), and a single swappable model backend before considering multi-model routing or action caching.
+
+---
+
+## Planned Repository Layout
+
+```text
+freefall/
+├── README.md
+├── AGENTS.md
+├── pyproject.toml              # Python project & dependencies (uv, Python 3.12+)
+├── core/                       # Native Swift Package (freefall-core)
+│   ├── Package.swift
+│   └── Sources/FreefallCore/
+│       ├── main.swift          # AppKit RunLoop entrypoint
+│       ├── Server.swift        # Unix Domain Socket JSON-RPC server
+│       ├── Capture.swift       # ScreenCaptureKit capture + dHash + app exclusion
+│       ├── Accessibility.swift # Pruned AXUIElement tree + Electron a11y toggle
+│       ├── Input.swift         # Tagged CGEvent injector + CGEventTap Yield/Stop
+│       └── Overlay.swift       # Transparent click-through NSWindow HUD & annotations
+└── src/freefall/               # Python orchestrator
+    ├── client.py               # Async UDS client to freefall-core
+    ├── brain/                  # Pluggable open-weight model backends (mlx-vlm, omni)
+    ├── agent.py                # Perceive -> Plan -> Guardrail -> Act/Annotate loop
+    ├── voice.py                # Isolated voice pipeline + barge-in (Phase 3)
+    └── cli.py                  # CLI: inspect, annotate, coach, run, voice
+```
+
+---
+
+## Incremental Roadmap
+
+Every phase is scoped to leave `freefall` as a working, demoable tool:
+
+* [ ] **Phase 1 — Native Engine & Safety (`freefall-core` + CLI)**
+  * Swift sidecar with `ScreenCaptureKit` capture, `dHash`, `AXUIElement` snapshot, tagged `CGEvent` injection, `CGEventTap` **Yield** (mouse) / **Hard Stop** (double-`Esc`), and transparent `NSWindow` HUD with drawing primitives.
+  * Python async UDS client + CLI (`freefall inspect`, `freefall annotate`, `freefall act`).
+* [ ] **Phase 2 — Open-Weights Vision Agent (`coach` & `run` modes)**
+  * Pluggable `Brain` backend (`mlx-vlm` with fast open GUI VLMs such as `Qwen3-VL` / `UI-TARS`), multi-action batching, and destructive-action confirmation gates.
+  * **Coach Mode** (`freefall coach "..."`): live on-screen annotations with zero mouse/keyboard control.
+  * **Autonomous Mode** (`freefall run "..."`): full perceive → ground → act → verify loop.
+* [ ] **Phase 3 — Full-Duplex Voice & Barge-In (`freefall voice`)**
+  * Isolated voice worker (keeping audio off the MLX GPU stream) with sub-200ms barge-in, plus evaluation of native omni models (e.g., `Qwen3-Omni-30B-A3B`) vs. decoupled `VAD + Whisper + Kokoro`.
+* [ ] **Phase 4 — Open-Source Polish & Benchmarks**
+  * Permission setup & local code-signing guide, privacy app-exclusion presets, model benchmarks on Apple Silicon, and recorded demos.
+
+---
+
+## Target Environment
+
+* **Hardware:** Apple Silicon Mac (M-series with unified memory; developed and tested on M5 Pro, 48 GB unified memory).
+* **OS & Toolchain:** macOS (ScreenCaptureKit / Swift 6+), Python 3.12+ managed via `uv`.
+* **macOS Permissions:** Screen Recording, Accessibility, and (for Phase 3) Microphone.
+
+---
+
+## License
+
+TBD (will be released under a permissive open-source license when made public).

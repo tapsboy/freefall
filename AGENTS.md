@@ -1,0 +1,87 @@
+# AGENTS.md — Contributor & AI Agent Guide for `freefall`
+
+This file captures the architectural invariants, engineering trade-offs, and working agreements for `freefall`. Both human contributors and AI coding agents should follow these guidelines and **keep this file and `README.md` up to date** whenever the design, protocol, or commands change.
+
+---
+
+## 1. Project Goals & Engineering Philosophy
+
+* **Open-Source Showcase First:** `freefall` demonstrates what is possible 100% locally on macOS / Apple Silicon with open-weight models. Prioritize **clarity, readability, and clean seams** over premature micro-optimization.
+* **Beginner-Friendly macOS Layer:** Keep the native Swift sidecar (`core/`) small, well-commented, and buildable with `swift build`—no Xcode GUI project required.
+* **Incremental Vertical Slices:** Every milestone must leave the repository in a functional, demoable state. Avoid building large speculative abstractions before they are exercised end-to-end.
+* **Living Documentation:** When a phase ships or an architectural assumption changes (e.g., IPC schema, model backend, CLI commands), update `README.md` and `AGENTS.md` in the same commit or PR.
+
+---
+
+## 2. Hard Architectural Invariants
+
+### A. Strict Swift vs. Python Boundary
+* **All macOS-native APIs live in `core/` (`freefall-core`, Swift):**
+  * `ScreenCaptureKit` (`SCStream`, `SCContentFilter`)
+  * `ApplicationServices` / `AXUIElement` (accessibility tree & element-at-point)
+  * `Quartz` / `CoreGraphics` (`CGEvent` injection, `CGEventTap` human takeover)
+  * `AppKit` (`NSWindow` transparent click-through HUD & annotation canvas)
+* **Do NOT use PyObjC in Python.** Python (`src/freefall/`) communicates with `freefall-core` exclusively over a local **Unix Domain Socket (UDS)** using newline-delimited JSON-RPC.
+
+### B. Canonical Coordinate System
+macOS uses three incompatible coordinate systems:
+1. `SCStream` captures in **backing pixels** (e.g., 2× on Retina displays).
+2. `AXUIElement` and `CGEvent` use **logical points, top-left origin**.
+3. AppKit `NSWindow` uses **logical points, bottom-left origin**.
+
+**Invariant:** `freefall-core` MUST perform all coordinate conversions internally. The IPC boundary exposes a single canonical coordinate space (logical display points with top-left origin, plus display dimensions/scale metadata) so Python never deals with Retina scaling or Y-axis flipping.
+
+### C. HUD Self-Exclusion & Privacy Filtering
+* `SCContentFilter` in `Capture.swift` MUST always exclude `freefall-core`'s own `SCRunningApplication` / windows. Otherwise HUD glow and annotations will pollute vision frames and constantly trip `dHash` change detection.
+* `Capture.swift` should also support an optional user-configured list of excluded bundle IDs (e.g., password managers, messaging apps) for privacy.
+
+### D. Tagged Synthetic Input & Two-State Human Takeover
+* Every synthetic `CGEvent` emitted by `freefall-core` MUST set `kCGEventSourceUserData` to the constant `0x46524545` (`"FREE"`).
+* `CGEventTap` monitors physical HID events (ignoring events carrying `0x46524545`) and enforces a **two-state safety model**:
+  1. **`YIELDED` (Soft Pause):** Triggered by physical mouse movement above a configurable threshold (default ~15–20 px cumulative delta to avoid trackpad graze false positives) or any physical mouse click. Immediately suppresses queued agent actions and notifies Python, while keeping screen capture active so the agent stays aware.
+  2. **`STOPPED` (Hard Stop):** Triggered by double-`Esc` (within ~400 ms) or the HUD stop control. Immediately cancels the active task and clears annotations.
+
+### E. `AXUIElement` Safety & Electron Support
+* Always set a short timeout (`AXUIElementSetMessagingTimeout`, e.g., `0.5s`) before querying target apps so a hung application never stalls `freefall-core`.
+* When inspecting Chromium/Electron apps (Chrome, VS Code, Slack, etc.), enable `AXManualAccessibility` / `AXEnhancedUserInterface` on the target application element where needed so web/DOM controls appear in the tree.
+* Prune the accessibility tree in Swift to interactive/meaningful nodes (roles, titles, bounds, enabled/focused state) before sending over IPC.
+
+### F. MLX GPU Isolation & Swappable Brain
+* **Never run concurrent MLX GPU inference across threads in one Python process.** When voice is added (Phase 3), run audio models (`Silero VAD`, `Whisper`, `Kokoro`) either in a separate process or on CPU/ONNX/CoreML so they cannot contend with or crash the VLM Metal stream.
+* Keep all model loading, prompting, and output parsing behind a clean `Brain` protocol in `src/freefall/brain/`. The agent loop and `freefall-core` must remain agnostic to whether the backend is `mlx-vlm` (`Qwen3-VL`, `UI-TARS`), a native omni model (`Qwen3-Omni`), or a remote/test mock backend.
+
+### G. Guardrails
+* Destructive-action confirmation must not rely *solely* on `AXUIElement` labels (which miss icon-only buttons and web canvases). Combine:
+  1. Target `AXUIElement` title/role inspection (*Delete*, *Send*, *Pay*, *Purchase*, *Remove*).
+  2. Model-emitted `risk` / `requires_confirmation` flag.
+  3. Command pattern checks (`rm`, `sudo`, `git push --force`, etc.) when typing into terminal apps.
+
+---
+
+## 3. Intentional Simplifications (Avoid Over-Engineering)
+
+Unless profiling demonstrates a concrete bottleneck, keep these simple:
+* **Frame Downscaling:** Use `SCStreamConfiguration` (`width`, `height`) built-in GPU scaling instead of writing custom Metal compute shaders.
+* **Frame Diffing:** Compute a lightweight 64-bit `dHash` on a 9×8 grayscale thumbnail in Swift (<0.1 ms).
+* **Frame Transport:** Send downscaled JPEG frames (~80–150 KB) over the Unix Domain Socket rather than managing a POSIX `shm` ring buffer.
+* **Single Active Model First:** Do not introduce dual-VLM routing (Tier 1 + Tier 2) or semantic action macro caching until real Phase 2 traces prove they are needed.
+
+---
+
+## 4. Local Development & Toolchain
+
+* **Target Dev Machine:** Apple Silicon (M5 Pro, 48 GB unified memory, macOS 27+, Swift 6.4+).
+* **Python:** Managed with `uv`, pinned to **Python 3.12 or 3.13** (avoid bleeding-edge Python 3.15+ until MLX/audio wheels catch up).
+* **Swift:** Standard Swift Package Manager in `core/`:
+  * Build: `swift build` (inside `core/`)
+  * Test: `swift test` (inside `core/`)
+* **macOS TCC Permissions Tip:** Rebuilding an unsigned Swift binary can invalidate Screen Recording / Accessibility grants in macOS System Settings. When testing locally, sign `freefall-core` with a consistent local signing identity or keep the binary at a stable path.
+
+---
+
+## 5. Planned Milestones
+
+1. **Phase 1:** `freefall-core` Swift sidecar + Python UDS client + CLI (`inspect`, `annotate`, `act`) + Yield/Stop verification.
+2. **Phase 2:** Swappable `mlx-vlm` Brain + `coach` mode (annotations only) + `run` mode (autonomous loop + batching + guardrails).
+3. **Phase 3:** Isolated voice worker (`freefall voice`) with barge-in + native omni model evaluation.
+4. **Phase 4:** OSS release polish (setup guide, privacy presets, benchmarks, demos).
