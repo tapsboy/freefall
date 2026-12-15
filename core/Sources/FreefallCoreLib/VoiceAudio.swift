@@ -67,10 +67,14 @@ final class VoiceAudio {
         self.owner = owner
         let input = engine.inputNode
         if echoCancel {
+            // Establish both sides of the duplex graph before negotiating formats.
+            _ = engine.outputNode
             do {
                 try input.setVoiceProcessingEnabled(true)
             } catch {
-                throw RPCError(code: "ECHO_UNAVAILABLE", message: "Voice processing unavailable.")
+                let cause = error as NSError
+                throw RPCError(code: "ECHO_UNAVAILABLE",
+                               message: "Voice processing enable failed (\(cause.domain) \(cause.code)).")
             }
         }
         let format = input.outputFormat(forBus: 0)
@@ -81,13 +85,20 @@ final class VoiceAudio {
         }
         engine.attach(player)
         engine.connect(player, to: engine.mainMixerNode, format: output)
+        if echoCancel {
+            // VoiceProcessingIO requires matching client formats on both buses.
+            // Let the mixer convert the 24 kHz Kokoro stream to the input format.
+            engine.connect(engine.mainMixerNode, to: engine.outputNode, format: format)
+        }
         microphone.install(on: input, format: format, engine: engine)
         do {
             try engine.start()
         } catch {
             shutdown()
             if echoCancel {
-                throw RPCError(code: "ECHO_UNAVAILABLE", message: "Audio route rejected voice processing.")
+                let cause = error as NSError
+                throw RPCError(code: "ECHO_UNAVAILABLE",
+                               message: "Voice processing start failed (\(cause.domain) \(cause.code)).")
             }
             throw RPCError(code: "AUDIO", message: "Audio engine failed to start.")
         }
@@ -165,7 +176,16 @@ final class VoiceSession {
             let pcm = JSONValue.string(batch.bytes.base64EncodedString())
             if request.params?.bool("timed") == true {
                 let now = AVAudioTime.seconds(forHostTime: mach_absolute_time())
-                return .object(["pcm": pcm, "age": batch.endTime.map { .double(now - $0) } ?? .null])
+                // Anchor playback to the render clock, independent of socket latency.
+                var elapsed = JSONValue.null
+                if audio.playing, let render = audio.player.lastRenderTime, render.isHostTimeValid,
+                   let position = audio.player.playerTime(forNodeTime: render), position.sampleRate > 0 {
+                    elapsed = .double(Double(position.sampleTime) / position.sampleRate
+                                      + now - AVAudioTime.seconds(forHostTime: render.hostTime))
+                }
+                return .object(["pcm": pcm, "age": batch.endTime.map { .double(now - $0) } ?? .null,
+                                "playing": .bool(audio.playing), "generation": .int(audio.generation),
+                                "playbackSeconds": elapsed])
             }
             return pcm
         case "voice.interrupt":

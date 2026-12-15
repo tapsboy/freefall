@@ -520,3 +520,88 @@ def test_voice_prompt_grounds_frontmost_app_and_scrollback():
 
     assert "Frontmost App" in _VOICE_SYSTEM_PROMPT
     assert "scrollback" in _VOICE_SYSTEM_PROMPT
+
+
+def test_reflections_and_simultaneous_speech():
+    import base64
+    pytest.importorskip("soxr")
+    rng = np.random.default_rng(41)
+    samples = rng.normal(0, .1, 24000).astype("float32")
+    ref = PlaybackReference(base64.b64encode(samples).decode(), 0.)
+    echo = sum(.2 * ref.audio[i:i + WINDOW] for i in (3000, 2930, 2880))
+    assert np.linalg.norm(ref.filter(echo, .22)) < .1 * np.linalg.norm(echo)
+    user = rng.normal(0, .018, WINDOW).astype("float32")
+    residual = ref.filter(user + echo, .22)
+    assert np.linalg.norm(residual - user) < .25 * np.linalg.norm(user)
+
+
+async def test_playback_requires_sustained_speech_and_clears_reference(session):
+    session.reference = Mock()
+    await frames(session, 1)
+    await frames(session, 1, False)
+    await frames(session, 1)
+    session.client.call.assert_not_awaited()
+    await frames(session, 1)
+    session.client.call.assert_awaited_once_with("voice.interrupt")
+    assert session.reference is None
+    assert len(session.preroll) == 3
+
+
+async def test_playback_gate_never_delays_approval_cancellation(session):
+    session.reference = Mock()
+    session.awaiting_approval = True
+    await frames(session, 1)
+    session.client.call.assert_awaited_once_with("voice.interrupt")
+
+
+def test_render_clock_alignment_and_bounded_tail():
+    pytest.importorskip("soxr")
+    ref = PlaybackReference("AAAAAA==", 0.)
+    assert not ref.expired({"playing": True, "playbackSeconds": .25}, 2.)
+    assert ref.started == 1.75
+    assert not ref.expired({"playing": False}, 2.1)
+    assert ref.expired({"playing": False}, 2.26)
+
+
+def test_kokoro_reflections_and_second_speaker():
+    import os
+    from pathlib import Path
+    from freefall.voice import Silero, Speech
+
+    directory = os.environ.get("FREEFALL_VOICE_MODELS")
+    if not directory:
+        pytest.skip("Set FREEFALL_VOICE_MODELS for the acoustic simulation")
+    speech = Speech(Path(directory))
+    ref = PlaybackReference(speech.synthesize(
+        "Open the toolbar and select the button near the top right of the window."
+    ), 0.)
+    other = PlaybackReference(speech.synthesize("Wait, which button?"), 0.).audio
+    echo = np.zeros_like(ref.audio)
+    for delay, gain in [(800, .4), (914, .3), (990, .25), (1500, .13)]:
+        echo[delay:] += gain * ref.audio[:-delay]
+
+    def interrupts(samples):
+        vad = Silero()
+        previous = False
+        for i in range(0, len(samples) - WINDOW, WINDOW):
+            voiced = vad(ref.filter(samples[i:i + WINDOW], i / 16000))
+            if voiced and previous:
+                return True
+            previous = voiced
+        return False
+
+    assert not interrupts(echo)
+    echo[16000:16000 + len(other)] += other
+    assert interrupts(echo)
+
+
+async def test_confirmation_time_included_in_interrupt_metric(session):
+    import time
+
+    session.options = VoiceOptions(echo_cancel=True, metrics=True)
+    session.client.call.side_effect = [{"generation": 2, "playing": True}]
+    session.reference = Mock()
+    start = time.monotonic() - .08
+    await session.feed(np.zeros(WINDOW), True, start)
+    await session.feed(np.zeros(WINDOW), True, start + .032)
+    assert session.metrics.values["First voiced frame to interrupt ACK"][0] >= 80
