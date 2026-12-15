@@ -36,6 +36,15 @@ Issues = "https://github.com/tapsboy/freefall/issues"
 [project.scripts]
 freefall = "freefall.cli:app"
 
+[project.optional-dependencies]
+voice = [
+    "faster-whisper==1.2.1",
+    "kokoro-onnx>=0.6.1",
+    "numpy>=2.5.5",
+    "onnxruntime>=1.32.0",
+    "soxr>=1.2.0",
+]
+
 [dependency-groups]
 dev = [
     "pytest>=8.3.0",

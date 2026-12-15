@@ -1022,3 +1022,35 @@ async def test_ax_press_non_pressable_and_ax_failed_fallback_to_click_and_type(t
     assert res2.status == "completed"
     assert client2.events_log == [("ax_press", 25), ("click", 600.0, 350.0), ("type", "hello")]
     assert res2.history[0].actions == ("click-fallback(#25)", 'type("hello")')
+
+
+def test_voice_question_is_distinct_from_visual_coaching():
+    control = AXElement(7, "AXButton", None, "New Note", None, None,
+                        AXRect(490, 30, 70, 32), True, False, ("AXPress",))
+    obs = Observation("Where is the option to open a new note?", "coach",
+                      _sample_frame(), _sample_ax(elements=(control,)), voice=True)
+    system, user = build_messages(obs)
+    assert system != _COACH_SYSTEM_PROMPT
+    assert user.index("id=7") < user.index(obs.goal)
+    assert "location" in user and "element_id" in user
+    assert build_messages(replace(obs, voice=False))[0] == _COACH_SYSTEM_PROMPT
+    turn = parse_plan_turn(
+        '{"explanation":"Top toolbar.","summary":"Highlight command in iTerm2",'
+        '"actions":[{"type":"ax_press","element_id":7}],'
+        '"annotations":[{"type":"circle","element_id":7}]}',
+        geometry=obs.frame.geometry, ax_snapshot=obs.ax_snapshot, mode="coach", voice=True,
+    )
+    assert turn.explanation == "Top toolbar." and not turn.summary
+    assert not turn.actions
+    assert (turn.annotations[0].x, turn.annotations[0].y) == (525, 46)
+
+
+def test_plain_answer_only_allowed_for_voice_coaching():
+    text = "Look in the top toolbar."
+    geom = _sample_geometry()
+    turn = parse_plan_turn(text, geometry=geom, mode="coach", voice=True)
+    assert turn.explanation == text and not turn.actions
+    assert parse_plan_turn(text, geometry=geom, mode="run").parse_error
+    assert parse_plan_turn(text, geometry=geom, mode="coach").parse_error
+    broken = parse_plan_turn('{"actions":[', geometry=geom, mode="coach", voice=True)
+    assert not broken.actions and broken.explanation == "Could you rephrase that?"

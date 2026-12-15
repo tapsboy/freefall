@@ -303,6 +303,13 @@ struct UDSIntegrationTests {
         #expect(healthResp.result?.objectValue?.string("version") == CoreController.version)
         #expect(healthResp.result?.objectValue?.string("safetyState") == "ready")
 
+        try sendRequest(RPCRequest(id: "6", method: "voice.check_approval"))
+        let (check, _) = try readResponse(matching: "6")
+        #expect(check.result == .string("Takeover monitor inactive. Check freefall doctor."))
+        try sendRequest(RPCRequest(id: "7", method: "voice.confirm"))
+        let (confirm, _) = try readResponse(matching: "7")
+        #expect(confirm.result == .bool(false))
+
         // 2. Hard stop -> emits safety.state_changed event and blocks input
         try sendRequest(RPCRequest(id: "2", method: "safety.stop", params: ["reason": .string("test_stop")]))
         let (stopResp, stopEvents) = try readResponse(matching: "2")
@@ -317,6 +324,13 @@ struct UDSIntegrationTests {
 
         let allEvents = stopEvents + blockedEvents
         #expect(allEvents.contains(where: { $0.event == "safety.state_changed" }))
+
+        // Voice must never reopen a stopped session or accept stale audio.
+        for method in ["voice.open", "voice.play", "voice.read"] {
+            try sendRequest(RPCRequest(id: method, method: method))
+            let (response, _) = try readResponse(matching: method)
+            #expect(response.error?.code == RPCErrorCode.stopped)
+        }
 
         // 4. Unknown method returns structured UNKNOWN_METHOD error
         try sendRequest(RPCRequest(id: "4", method: "does.not.exist"))
@@ -347,5 +361,44 @@ struct UDSIntegrationTests {
 
         let unknownURL = AppLauncher.resolveApplicationURL(named: "DefinitelyNonexistentFreefallTestApp")
         #expect(unknownURL == nil)
+    }
+}
+
+@Suite("Voice approvals")
+struct VoiceApprovalTests {
+    private func shift(_ sides: UInt64) -> CGEventFlags {
+        CGEventFlags(rawValue: CGEventFlags.maskShift.rawValue | sides)
+    }
+
+    @Test("Rapid overlap in either order is latched only after release")
+    func freshChord() {
+        for (first, second, side) in [(56, 60, 2), (60, 56, 4), (56, 60, 0)] {
+            var a = VoiceApproval(shiftHeld: false, start: 10)
+            a.receive(key: Int64(first), flags: shift(UInt64(side)), timestamp: 11, userData: 0)
+            a.receive(key: Int64(second), flags: shift(side == 0 ? 0 : 6), timestamp: 12, userData: 0)
+            a.receive(key: Int64(second), flags: shift(UInt64(side)), timestamp: 13, userData: 0)
+            #expect(a.phase == .both)
+            a.receive(key: Int64(first), flags: [], timestamp: 14, userData: 0)
+            #expect(a.phase == .approved)
+            a.cancel()
+            #expect(a.phase == .cancelled)
+        }
+    }
+
+    @Test("Pre-held, stale, tagged and separate Shift presses cannot approve")
+    func invalidChords() {
+        var a = VoiceApproval(shiftHeld: true, start: 10)
+        a.receive(key: 60, flags: shift(6), timestamp: 11, userData: 0)
+        #expect(a.phase == .releaseFirst)
+        a.receive(key: 60, flags: [], timestamp: 12, userData: 0)
+        a.receive(key: 56, flags: shift(2), timestamp: 9, userData: 0)
+        a.receive(key: 56, flags: shift(2), timestamp: 13, userData: kFreefallEventUserData)
+        #expect(a.timeoutMessage == "Only right Shift detected.")
+        for key: Int64 in [56, 60] {
+            a.receive(key: key, flags: .maskShift, timestamp: 14, userData: 0)
+            a.receive(key: key, flags: [], timestamp: 15, userData: 0)
+        }
+        #expect(a.phase == .ready)
+        #expect(a.timeoutMessage.contains("without a fresh overlapping press"))
     }
 }

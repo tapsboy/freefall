@@ -125,6 +125,7 @@ class MLXVLMBrain:
             geometry=obs.frame.geometry,
             ax_snapshot=obs.ax_snapshot,
             mode=obs.mode,
+            voice=obs.voice,
             coord_space="norm1000",
         )
         return PlanTurn(

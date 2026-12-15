@@ -87,6 +87,10 @@ public final class OverlayController {
 
     public init() {}
 
+    func isShowingApproval(_ prompt: String) -> Bool {
+        mode == .active && statusMessage == prompt && window?.isVisible == true
+    }
+
     public func currentMode() -> OverlayMode {
         mode
     }
@@ -301,7 +305,10 @@ private final class OverlayCanvasView: NSView {
             .foregroundColor: NSColor.white,
         ]
         let nsStr = NSString(string: text)
-        let textSize = nsStr.size(withAttributes: attrs)
+        let textSize = nsStr.boundingRect(
+            with: CGSize(width: max(100, bounds.width - 80), height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attrs
+        ).integral.size
         let padX: CGFloat = 14
         let padY: CGFloat = 6
         let dotSpace: CGFloat = 14
@@ -336,8 +343,9 @@ private final class OverlayCanvasView: NSView {
         ctx.fillEllipse(in: dotRect)
 
         nsStr.draw(
-            at: CGPoint(x: dotRect.maxX + 6, y: pillRect.minY + padY),
-            withAttributes: attrs
+            with: CGRect(origin: CGPoint(x: dotRect.maxX + 6, y: pillRect.minY + padY), size: textSize),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: attrs
         )
         ctx.restoreGState()
     }

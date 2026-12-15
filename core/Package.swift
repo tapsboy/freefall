@@ -29,7 +29,8 @@ let package = Package(
         .executableTarget(
             name: "freefall-core",
             dependencies: ["FreefallCoreLib"],
-            path: "Sources/freefall-core"
+            path: "Sources/freefall-core",
+            linkerSettings: [.unsafeFlags(["-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__info_plist", "-Xlinker", "VoiceInfo.plist"])]
         ),
         .testTarget(
             name: "FreefallCoreTests",

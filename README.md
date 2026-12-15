@@ -8,7 +8,7 @@
   <strong>A local-first, open-weights real-time desktop agent for macOS (Apple Silicon), inspired by OpenAI Skydive.</strong>
 </p>
 
-> **Project Status:** Phase 2 complete (`mlx-vlm` Brain, `coach` & `run` modes, 3-layer guardrails, and zero-VLM fast-path). Next up: Phase 3 (Isolated Full-Duplex Voice & Barge-In). Docs and diagrams evolve as each phase ships.
+> **Project Status:** Phase 2 complete (`mlx-vlm` Brain, `coach` & `run` modes, 3-layer guardrails, and zero-VLM fast-path). Phase 3 conversational coaching and opt-in voice control are in preview. Docs and diagrams evolve as each phase ships.
 
 ---
 
@@ -31,7 +31,7 @@ Cloud computer-use agents have shown that real-time audio-visual desktop control
 `freefall` splits responsibilities cleanly across two processes communicating over a local **Unix Domain Socket (UDS)**:
 
 1. **`freefall-core` (Swift Sidecar):** Owns all macOS-native APIs (`ScreenCaptureKit`, `AXUIElement`, `CGEvent`, `CGEventTap`, and the transparent `NSWindow` HUD). Runs persistently so macOS permissions stay warm while you iterate rapidly on Python.
-2. **`freefall` (Python Orchestrator):** Owns the async perceive → plan → guardrail → act/annotate loop, swappable MLX model backends, and (in Phase 3) an isolated full-duplex voice worker.
+2. **`freefall` (Python Orchestrator):** Owns the async perceive → plan → guardrail → act/annotate loop, swappable MLX model backends, and CPU-only speech inference.
 
 ```mermaid
 flowchart TB
@@ -46,6 +46,7 @@ flowchart TB
         AX["Accessibility.swift<br/>Pruned AXUIElement tree<br/>Electron a11y + AXPress"]
         HUD["Overlay.swift<br/>Click-through NSWindow<br/>Edge glow + annotations"]
         Input["Input.swift<br/>Tagged CGEvent (0x46524545)<br/>CGEventTap: Yield / 2x Esc"]
+        Audio["VoiceAudio.swift<br/>Microphone + player"] <--> IPC
         IPC["Server.swift<br/>Unix Domain Socket (JSON-RPC)"]
 
         SC --> IPC
@@ -107,6 +108,8 @@ freefall/
 │   │   │   ├── AppLauncher.swift    # Native NSWorkspace + AX window raise/unminimize (app.open)
 │   │   │   ├── Input.swift          # Tagged CGEvent injector (0x46524545) + CGEventTap
 │   │   │   ├── Overlay.swift        # Transparent click-through NSWindow HUD & annotations
+│   │   │   ├── VoiceApproval.swift  # Physical confirmation of voice tasks and risky actions
+│   │   │   ├── VoiceAudio.swift     # Connection-owned microphone and interruptible playback
 │   │   │   ├── Server.swift         # Dependency-free Unix Domain Socket JSON-RPC server
 │   │   │   └── CoreController.swift # RPC method router & safety transition coordinator
 │   │   └── freefall-core/
@@ -167,6 +170,89 @@ uv run pytest -v
 
 ---
 
+### Try voice coaching (Phase 3 preview)
+
+Start with headphones. The microphone stays active during replies. By default, voice answers English questions and draws coach annotations without controlling your Mac. Desktop control requires an explicit flag and physical approval.
+
+Run the following once for the optional CPU dependencies and local speech weights (about 410 MiB). The fast vision profile also needs its usual first-run model download.
+
+```bash
+uv sync --extra voice
+models="$HOME/.cache/freefall/voice"
+mkdir -p "$models"
+uv run hf download Systran/faster-whisper-tiny.en --local-dir "$models/whisper"
+for file in kokoro-v1.0.onnx voices-v1.0.bin; do
+  curl -fL "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/$file" -o "$models/$file"
+done
+```
+
+To exercise the speech pipeline with a synthetic question and a mock Brain, run `FREEFALL_VOICE_MODELS="$HOME/.cache/freefall/voice" uv run --extra voice pytest -v tests/test_voice.py`. This uses no devices or live screen data.
+
+From a terminal with Screen Recording and Accessibility grants, rebuild and restart the daemon. Check the event tap in `doctor` and check Microphone separately. If its status is `undetermined`, add `--request-mic` to the listening command. For a denied grant, check System Settings → Privacy & Security → Microphone.
+
+```bash
+swift build --package-path core
+uv run freefall daemon stop
+uv run freefall doctor
+uv run freefall voice --check-mic
+uv run freefall voice
+```
+
+Switch to Notes and ask “Where is the option to open a new note?” Voice asks the model to describe the location and circle a matching accessibility control when available. Check the result against the actual toolbar. The small model can misidentify controls or shortcuts.
+
+Ask “Where is the file menu?” and start another question mid-reply. Check that playback cuts off, the old reply stays cancelled and the new question gets a fresh answer. Move the mouse to verify Yield stays latched. Double Esc stops both devices. Ctrl+C exits. Use `freefall safety resume` explicitly before restarting after a hard stop.
+
+* If the audio engine stops, Swift tries to restart it in place. If the input rate changes or restart fails, voice can reopen the devices up to three times. Wait for “Listening again” and repeat your question. If it keeps stopping, check both devices in System Settings → Sound and try the built-in microphone.
+* Use `--models PATH` for a different speech directory. Repeat `--exclude BUNDLE_ID` to set screenshot exclusions. Screenshot exclusions do not redact AX data. Audio and transcripts stay in memory. No voice traces are written.
+* Swift pulls in microphone samples and plays replies. Python resamples to 16 kHz and runs Silero on 32 ms windows. It starts screenshot and AX capture around window seven (224 ms of audio), ends a turn after 448 ms of silence or 20 seconds, then runs Whisper → agent → Kokoro. A long question can outlast the screen state captured near onset.
+
+#### Conversation and echo
+
+Ask a follow-up such as “What keyboard shortcut does that?” The coach keeps up to four question and answer pairs in memory, capped at 300 characters per side. Answers enter history when queued, so the coach may remember a reply you interrupted. Say **“Forget conversation”** to clear history. Exiting or fully reopening the audio device also clears it. Use `--profile balanced` to try a larger vision model.
+
+For speakers, try `uv run freefall voice --echo-cancel --metrics`. Swift requests native voice processing. Python also subtracts strongly correlated, delayed copies of Kokoro audio before VAD. If the current audio route rejects native processing, the CLI reports the fallback and uses CPU suppression alone. Room reflections, distortion and simultaneous speech can still cause missed or false interruptions. Headphones remain the most reliable option.
+
+#### Optional desktop control
+
+Run `uv run freefall voice --control` in a **ready** session, then say **“Computer, please open Notes.”** If Freefall hears only a partial prefix or a bare command such as “open Safari”, it asks you to repeat the full request. Questions such as “How do I open Safari?” stay in coach mode. The prefix is an explicit routing cue. Anyone nearby or audio from a speaker could trigger a proposal.
+
+1. Check the full task in the HUD. To approve, hold **left Shift**, press **right Shift** while still holding left, then release both within 12 seconds. The HUD shows which key is held and when to release. Moving the mouse enough to yield, clicking, changing foreground apps or waiting cancels the proposal. Double Esc hard-stops the session.
+2. The task uses the existing fast path or autonomous agent. It takes fresh observations for planning and does not inherit the coaching conversation. The initial approval authorizes the whole task. Model risk flags, destructive AX labels and terminal command checks each trigger an additional HUD review when applicable. Never approve an unexpected task. The model and checks can miss risks.
+3. Speaking while the initial proposal is pending cancels it. New speech during autonomous execution triggers hard Stop, including during a risky step review. Actions that already happened cannot be undone. Mouse takeover stays latched. Only use `uv run freefall safety resume` manually when ready to rearm.
+
+To test the keys alone, stop voice and run `uv run freefall voice --check-approval` in a ready session. Wait for the test HUD, keep the mouse still and use the same gesture. The check opens no microphone, runs no task and grants no future approval. On timeout the terminal reports which Shift events arrived. After rebuilding Swift, restart the daemon from your permission-granted terminal with `uv run freefall daemon stop` followed by `uv run freefall doctor`.
+
+For a live check, use a disposable document. Let one proposal expire, approve another and verify the actual result. Check that mouse takeover blocks the next command and double Esc stops playback and input. Do not test destructive actions on real data.
+
+**If control is paused**, the daemon has yielded to mouse input. The `--control` flag never rearms it. Press Ctrl+C and use the following single command when ready, then keep the mouse still. You can also run just the resume command from a second terminal while voice is listening. Repeat your request after “Control ready”. Paused requests are discarded.
+
+```bash
+uv run freefall safety resume && uv run freefall voice --control --echo-cancel --metrics --show-transcript
+```
+
+#### Debugging a spoken request
+
+Use `uv run freefall voice --control --show-transcript` to print recognized speech, the route and queued replies. Say “Computer, please open Safari” without a long pause. `You [control]` means Freefall recognized the command format. Wait for `[approval]` and check the task at the top center of your main display. Stay silent while pressing and releasing both Shift keys. Reading the transcript aloud cancels the pending approval. A command embedded in a longer utterance triggers a retry. There is no approval button. `[repeat]` asks for a complete command, `[help]` explains how to approve a Freefall command, `[coach]` gives guidance, and `[reset]` clears conversation memory.
+
+This is opt-in. Terminal scrollback, shell redirection and subsequent screenshots may expose the displayed text. “Forget conversation” does not clear scrollback. Freefall does not create a transcript file.
+
+#### Measuring the voice loop
+
+`--metrics` prints rolling p50 and p95 timings for up to 100 samples per stage (`Whisper`, `Coach VLM`, `Command exec`, `Kokoro`) without printing transcripts, and excludes human approval wait from `Endpoint to playback queued`. The interruption estimate runs from the first **Silero-positive frame** to the Swift acknowledgement while audio was queued. This omits any earlier undetected speech and physical output delay. To check the **under 200 ms audible target**, measure actual speech onset to audible cutoff separately. In-flight inference may finish after cancellation.
+
+```bash
+# Synthetic speech, no devices needed
+uv run --extra voice python benchmarks/voice.py
+uv run --extra voice python benchmarks/voice.py --short-prefix
+# Optionally compare a second local CTranslate2 English Whisper directory
+uv run --extra voice python benchmarks/voice.py --compare /path/to/whisper-base.en
+
+# With an authorized, idle daemon and no other voice session
+uv run --extra voice python benchmarks/interrupt.py
+```
+
+The interruption benchmark opens the microphone and queues digital silence. It discards microphone content and uses packet sizes and timestamps to pace synthetic clips through Silero. See [measurement notes](benchmarks/README.md) for results and limitations.
+
 ### Verify typing in Apple Notes
 
 From a terminal with Screen Recording and Accessibility access, select a disposable note and run:
@@ -193,7 +279,10 @@ Every phase is scoped to leave `freefall` as a working, demoable tool:
   * **Coach Mode** (`freefall coach "..."`): live AX-snapped on-screen annotations with zero mouse/keyboard control (plus `--follow` step-by-step tracking).
   * **Autonomous Mode** (`freefall run "..."`): full perceive → ground → guardrail → act → verify loop with live Yield/Stop handling.
 * [ ] **Phase 3 — Full-Duplex Voice & Barge-In (`freefall voice`)**
-  * Isolated voice worker (keeping audio off the MLX GPU stream) with sub-200ms barge-in, plus evaluation of native omni models (e.g., `Qwen3-Omni-30B-A3B`) vs. decoupled `VAD + Whisper + Kokoro`.
+  * [x] CPU Silero + Whisper → coach → Kokoro with onset prefetch and interruptible playback.
+  * [x] In-memory follow-ups, native and CPU echo handling, device recovery, timing metrics and synthetic benchmarks.
+  * [x] Opt-in desktop commands with physical HUD confirmation and existing action guardrails.
+  * [ ] Verify live acoustic cutoff, speaker echo and physical command approvals across devices.
 * [ ] **Phase 4 — Open-Source Polish & Benchmarks**
   * Permission setup & local code-signing guide, privacy app-exclusion presets, model benchmarks on Apple Silicon, and recorded demos.
 * [ ] **Phase 5 — Landing Page**

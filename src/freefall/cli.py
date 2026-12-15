@@ -1030,5 +1030,68 @@ def run(
         console.print("\n[dim]Run interrupted.[/dim]")
 
 
+@app.command()
+def voice(
+    models: Path = Path.home() / ".cache/freefall/voice",
+    request_mic: bool = typer.Option(False, "--request-mic"),
+    check_approval: bool = typer.Option(
+        False, "--check-approval", help="Test both Shift keys without listening or executing a task."
+    ),
+    check_mic: bool = typer.Option(False, "--check-mic"),
+    control: bool = typer.Option(False, "--control", help="Allow HUD-approved Computer commands."),
+    echo_cancel: bool = typer.Option(False, "--echo-cancel", help="Enable native voice processing."),
+    metrics: bool = typer.Option(False, "--metrics", help="Print local latency percentiles."),
+    show_transcript: bool = typer.Option(
+        False, "--show-transcript", help="Print recognized speech, route and replies in terminal scrollback."
+    ),
+    profile: str = typer.Option("fast", "--profile", help="Vision model profile."),
+    exclude: list[str] | None = typer.Option(None, "--exclude"),
+    socket: SocketOpt = None,
+) -> None:
+    """Ask follow-up questions or opt into physically confirmed desktop control."""
+    from freefall.agent import AgentConfig, FreefallAgent
+    from freefall.brain import MLXVLMBrain, resolve_model_id
+    from freefall.voice import VoiceOptions, run_voice
+
+    async def _inner():
+        async with FreefallClient(socket_path=socket, auto_start=True) as client:
+            if check_approval:
+                print("Wait for the test HUD. Hold left Shift, add right Shift, then release both within 12 seconds.")
+                try:
+                    result = await client.call("voice.check_approval", timeout=14)
+                except FreefallRPCError as exc:
+                    if exc.code != "UNKNOWN_METHOD":
+                        raise
+                    raise FreefallError(
+                        "Restart the daemon with uv run freefall daemon stop and uv run freefall doctor."
+                    ) from exc
+                except TimeoutError as exc:
+                    raise FreefallError("Approval check timed out waiting for the daemon.") from exc
+                if result != "approved":
+                    raise FreefallError(str(result))
+                print("Both Shift keys detected and released. No task ran.")
+                return
+            if check_mic:
+                console.print("Microphone", await client.call("voice.permission"))
+                return
+            try:
+                brain = MLXVLMBrain(resolve_model_id(profile=profile), max_tokens=384)
+            except ValueError as exc:
+                raise FreefallError(str(exc)) from exc
+            try:
+                config = AgentConfig(excluded_bundle_ids=tuple(exclude or ()))
+                options = VoiceOptions(
+                    control=control, echo_cancel=echo_cancel, metrics=metrics, show_transcript=show_transcript
+                )
+                await run_voice(FreefallAgent(client, brain, config), models, request_mic, options)
+            finally:
+                await brain.close()
+
+    try:
+        _run(_inner())
+    except KeyboardInterrupt:
+        console.print("Voice stopped.")
+
+
 if __name__ == "__main__":
     app()
