@@ -167,6 +167,20 @@ uv run pytest -v
 
 ---
 
+### Verify typing in Apple Notes
+
+From a terminal with Screen Recording and Accessibility access, select a disposable note and run:
+
+```bash
+uv run freefall daemon stop
+uv run freefall doctor
+uv run freefall run "open Notes and write a quick hello" --trace-dir /tmp/ff-trace
+```
+
+Check both grants in `doctor` before starting the run. The model is prompted to create a new note or use a focused blank editor. Verify that `hello` appears once and existing text is intact. A completed plan alone does not verify the edit.
+
+Keep traces private. They include screenshots, model output and action text. Each JSON file's `ax_before` records the frontmost bundle and focused or targeted accessibility elements before the step, when available. Use a fresh trace directory for each run.
+
 ## Incremental Roadmap
 
 Every phase is scoped to leave `freefall` as a working, demoable tool:

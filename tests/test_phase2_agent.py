@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import secrets
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -244,6 +246,18 @@ def test_prompts_have_no_fake_examples_and_add_parse_error_hint() -> None:
     assert ax_user_prompt.count("Frontmost App:") == 1
 
 
+def test_focused_editor_survives_prompt_limit() -> None:
+    button, other = _sample_ax().elements
+    editor = replace(other, role="AXTextArea", focused=True, title="Body", actions=())
+    obs = Observation(
+        goal="write hello", mode="run", frame=_sample_frame(),
+        ax_snapshot=_sample_ax(elements=(button, editor)),
+    )
+    _, prompt = build_messages(obs, max_ax_elements=1)
+    assert 'id=2 TextArea "Body"' in prompt and "(focused)" in prompt
+    assert "id=1 " not in prompt
+
+
 def test_parse_plan_turn_json_repair_and_annotation_validation() -> None:
     geom = _sample_geometry()
     ax = _sample_ax()
@@ -437,6 +451,16 @@ async def test_leading_open_app_prefix_executes_before_vlm(monkeypatch: pytest.M
     assert len(brain.observations) == 1
     assert brain.observations[0].goal == "write a quick hello (in Notes)"
     assert brain.observations[0].history[0].outcome == "fast_path"
+
+    obs = brain.observations[0]
+    editor = replace(_sample_ax().elements[0], role="AXTextArea", focused=True, value="old text")
+    populated = replace(obs, ax_snapshot=_sample_ax(elements=(editor,)))
+    assert "create a fresh note" in build_messages(populated)[1]
+    blank = replace(obs, ax_snapshot=_sample_ax(elements=(replace(editor, value=None),)))
+    assert "Blank note already focused" in build_messages(blank)[1]
+    assert "create a fresh note" not in build_messages(blank)[1]
+    assert "create a fresh note" not in build_messages(replace(populated, mode="coach"))[1]
+    assert "create a fresh note" not in build_messages(replace(populated, history=()))[1]
 
 
 # ----------------------------------------------------------------------
@@ -883,7 +907,7 @@ async def test_ax_press_history_includes_element_label() -> None:
     assert brain.observations[1].history[0].actions == ('ax_press(#1 "Save")',)
 
 
-async def test_ax_press_non_pressable_and_ax_failed_fallback_to_click_and_type() -> None:
+async def test_ax_press_non_pressable_and_ax_failed_fallback_to_click_and_type(tmp_path: Path) -> None:
     text_area = AXElement(
         id=24,
         role="AXTextArea",
@@ -965,8 +989,13 @@ async def test_ax_press_non_pressable_and_ax_failed_fallback_to_click_and_type()
     res1 = await FreefallAgent(
         client1,  # type: ignore[arg-type]
         brain1,
-        AgentConfig(max_steps=3, settle_delay_s=0.0, enable_fast_path=False),
+        AgentConfig(max_steps=3, settle_delay_s=0.0, enable_fast_path=False, trace_dir=tmp_path),
     ).run("write hello")
+    trace = json.loads((tmp_path / "step_001.json").read_text())
+    target, = trace["ax_before"]["elements"]
+    assert target["id"] == 24 and target["role"] == "AXTextArea"
+    assert not target["focused"] and not target["pressable"]
+    assert "value" not in target
     assert res1.status == "completed"
     assert client1.events_log == [("click", 650.0, 400.0), ("type", "hello")]
     assert res1.history[0].actions == ('click(#24 "Note Body")', 'type("hello")')

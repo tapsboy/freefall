@@ -70,7 +70,12 @@ def format_ax_elements(
         return f"{header}\n(No interactive AX elements reported)"
 
     lines = [header, "Accessibility Elements (id | role | label | [x, y, w, h] in 0-1000):"]
-    for el in ax_snapshot.elements[:max_elements]:
+    # A long sidebar can push the focused editor past the prompt budget.
+    elements = ax_snapshot.elements
+    if len(elements) > max_elements:
+        elements = sorted(elements, key=lambda el: not el.focused)
+    shown = elements[:max_elements]
+    for el in shown:
         role = el.role.removeprefix("AX")
         label = (el.display_label or "").replace("\n", " ").strip()
         if len(label) > 60:
@@ -89,7 +94,7 @@ def format_ax_elements(
         lines.append(f'id={el.id} {role} "{label}" [{nx},{ny},{nw},{nh}]{flag_str}')
 
     if len(ax_snapshot.elements) > max_elements or ax_snapshot.truncated:
-        lines.append(f"... ({len(ax_snapshot.elements)} elements shown)")
+        lines.append(f"... ({len(shown)} elements shown)")
     return "\n".join(lines)
 
 
@@ -128,5 +133,26 @@ def build_messages(obs: Observation, *, max_ax_elements: int = 45) -> tuple[str,
             f"WARNING: Screen dHash has barely changed for {obs.stall_count} step(s). "
             "Do NOT repeat the exact same click/action; try a different UI element, shortcut, or scroll."
         )
+
+    ax = obs.ax_snapshot
+    if (
+        obs.mode == "run"
+        and ax is not None
+        and ax.bundle_id == "com.apple.Notes"
+        and obs.history
+        and obs.history[0].outcome == "fast_path"
+        and obs.goal.lower().startswith("write ")
+    ):
+        editor = next((el for el in ax.elements if el.role == "AXTextArea" and el.focused), None)
+        if editor and not editor.value:
+            parts.append(
+                "Blank note already focused. If this is the intended destination, type directly. "
+                "Set done=true only if typing completes the goal."
+            )
+        elif len(obs.history) == 1:
+            parts.append(
+                'Unless asked to edit an existing note, first create a fresh note. '
+                'Return only {"actions":[{"type":"key","key":"n","modifiers":["cmd"]}],"done":false}'
+            )
 
     return system_prompt, "\n".join(parts)

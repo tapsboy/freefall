@@ -53,6 +53,8 @@ macOS uses three incompatible coordinate systems:
 * Preset `MODEL_PROFILES` (`fast`: `Qwen3-VL-2B-Instruct-4bit`, `balanced`: `Qwen3-VL-4B-Instruct-4bit`, `smart`: `Qwen4-35B-A3B-4bit`, `gui`: `UI-TARS-1.5-7B-4bit`) are overrideable via `--model <hf-repo>`, and `MockBrain` enables 100% offline tests.
 * **Agent Loop Hygiene (`src/freefall/agent.py`, `src/freefall/fastpath.py`):** Trivial single-step commands (`open <app>`, `scroll`, `type`, `press`) hit a deterministic zero-VLM fast-path; VLM runs enforce consecutive duplicate-action suppression, an 8-turn sliding observation window, and `AXUIElement` bounds snapping in `coach` mode.
 
+* **Notes smoke test:** Follow the README from a TCC-granted terminal after restarting the daemon. Verify the editor contents independently of model completion. Keep focused elements within the prompt budget and limit `ax_before` trace metadata to focused and AX-targeted nodes without text values. Never commit screenshots or local traces.
+
 ### G. Guardrails
 * Destructive-action confirmation must not rely *solely* on `AXUIElement` labels (which miss icon-only buttons and web canvases). Combine:
   1. Target `AXUIElement` title/role inspection (*Delete*, *Send*, *Pay*, *Purchase*, *Remove*).

@@ -225,6 +225,8 @@ class FreefallAgent:
         img_path = self.config.trace_dir / f"step_{step:03d}.jpg"
         json_path = self.config.trace_dir / f"step_{step:03d}.json"
         img_path.write_bytes(obs.frame.jpeg_bytes())
+        ax = obs.ax_snapshot
+        target_ids = {action.element_id for action in turn.actions if action.kind == "ax_press"}
         payload = {
             "step": step,
             "mode": obs.mode,
@@ -232,6 +234,21 @@ class FreefallAgent:
             "model_id": self.brain.model_id,
             "dhash": obs.frame.dhash,
             "stall_count": obs.stall_count,
+            "ax_before": None if ax is None else {
+                "bundle_id": ax.bundle_id,
+                "truncated": ax.truncated,
+                "elements": [
+                    {
+                        "id": el.id,
+                        "role": el.role,
+                        "frame": asdict(el.frame),
+                        "focused": el.focused,
+                        "enabled": el.enabled,
+                        "pressable": "AXPress" in el.actions,
+                    }
+                    for el in ax.elements if el.focused or el.id in target_ids
+                ],
+            },
             "turn": {
                 "explanation": turn.explanation,
                 "done": turn.done,
