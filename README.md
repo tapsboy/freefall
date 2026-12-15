@@ -222,6 +222,12 @@ Run `uv run freefall voice --control` in a **ready** session, then say **“Comp
 
 For a live check, use a disposable document. Let one proposal expire, approve another and verify the actual result. Check that mouse takeover blocks the next command and double Esc stops playback and input. Do not test destructive actions on real data.
 
+**If control is paused**, the daemon has yielded to mouse input. The `--control` flag never rearms it. Press Ctrl+C and use the following single command when ready, then keep the mouse still. You can also run just the resume command from a second terminal while voice is listening. Repeat your request after “Control ready”. Paused requests are discarded.
+
+```bash
+uv run freefall safety resume && uv run freefall voice --control --echo-cancel --metrics --show-transcript
+```
+
 #### Debugging a spoken request
 
 Use `uv run freefall voice --control --show-transcript` to print recognized speech, the route and queued replies. Say “Computer, please open Safari” without a long pause. `You [control]` means Freefall recognized the command format. Check the HUD for approval. `[repeat]` asks for a complete command, `[coach]` gives guidance, and `[reset]` clears conversation memory.

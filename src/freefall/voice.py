@@ -80,7 +80,7 @@ class VoiceOptions:
 # bare imperative can request a retry, but only both words can propose a task.
 _COMMAND = re.compile(r"computer[\s,.:!?–—-]+please[\s,.:!?–—-]+(\w.*)", re.I)
 _PARTIAL = re.compile(
-    r"(?:(?:computers?|please)[\s,.:!?–—-]+)?"
+    r"(?:(?:computers?|(?:\w+[\s,.:!?–—-]+)?please)[\s,.:!?–—-]+)?"
     r"(?:open|launch|scroll|press|type|click)\b|^computers?\b[\s,.:!?–—-]*(?:please\b|$)",
     re.I,
 )
@@ -100,6 +100,36 @@ def voice_route(text: str, control: bool) -> tuple[str, str]:
         if _PARTIAL.match(text):
             return "repeat", ""
     return "coach", text
+
+
+async def report_control_state(client):
+    """Report the daemon's actual gate independently of the CLI opt-in."""
+    previous = None
+
+    def report(state):
+        nonlocal previous
+        if state == previous:
+            return
+        previous = state
+        if state == "ready":
+            print("Control ready. Say ‘Computer, please’ followed by a task. Review the HUD.", flush=True)
+        elif state == "yielded":
+            print(
+                "Control paused (mouse takeover). Coaching still works. When ready, run "
+                "uv run freefall safety resume in another terminal, then repeat your command.",
+                flush=True,
+            )
+        elif state == "stopped":
+            print("Control stopped. Resume manually before restarting voice.", flush=True)
+
+    def on_event(event):
+        if event.event == "safety.state_changed":
+            report(event.data.get("state"))
+
+    client.on_event(on_event)
+    status = await client.safety_status()
+    if previous is None:
+        report(status.state)
 
 
 def display_text(text: str) -> str:
@@ -168,7 +198,8 @@ class VoiceLoop:
         self.reference = None
         self.metrics = Metrics()
         self.controlling = False
-        self.preroll = deque(maxlen=5)
+        # Retain 320 ms before Silero fires to avoid clipping a quiet first word.
+        self.preroll = deque(maxlen=10)
         self.frames = []
         self.silence = 0
         self.context = None
@@ -201,7 +232,7 @@ class VoiceLoop:
 
     async def command(self, goal, generation):
         if (await self.client.safety_status()).state != "ready":
-            return "Control is paused. Resume manually before giving a command."
+            return "Control is paused. Run freefall safety resume in a terminal, then repeat your command."
         if not await self.confirm(f"Run task: {goal}", generation):
             return "Task cancelled."
 
@@ -433,7 +464,7 @@ async def run_voice(agent: FreefallAgent, directory: Path, request_mic: bool, op
         opened = True
         await agent.configure_capture()
         if options.control:
-            print("Control enabled. Say Computer, please followed by a task. Check the HUD before approving.")
+            await report_control_state(client)
         print("Listening for coaching questions. Double Esc or Ctrl+C to stop.")
         await listen_with_recovery(agent, speech, worker, vad, rate, options)
     finally:

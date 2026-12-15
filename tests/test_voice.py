@@ -373,7 +373,8 @@ async def test_safari_voice_route_requires_hud_approval(session, text, capsys):
 
 
 @pytest.mark.parametrize("text", [
-    "Please open Safari.", "Computer.", "Computer, please.", "Open Safari.", "Computers open Safari."
+    "Please open Safari.", "Computer.", "Computer, please.", "Open Safari.", "Computers open Safari.",
+    "completed please open Safari"
 ])
 async def test_incomplete_safari_command_requests_retry_without_acting(session, text, capsys):
     session.options = VoiceOptions(control=True)
@@ -392,3 +393,29 @@ async def test_transcript_is_opt_in_and_terminal_safe(session, capsys):
     output = capsys.readouterr().out
     assert "You [coach] How do I open Safari?" in output and "\x1b" not in output
     assert "Freefall Use the menu" in output
+
+
+async def test_control_reports_yield_on_startup_and_state_changes(session, capsys):
+    from freefall.voice import report_control_state
+
+    await report_control_state(session.client)
+    initial = capsys.readouterr().out
+    assert "Control paused" in initial and "uv run freefall safety resume" in initial
+    callback = session.client.on_event.call_args.args[0]
+    callback(SimpleNamespace(event="safety.state_changed", data={"state": "ready"}))
+    assert "Control ready" in capsys.readouterr().out
+    callback(SimpleNamespace(event="safety.state_changed", data={"state": "yielded"}))
+    assert "Control paused" in capsys.readouterr().out
+    session.client.resume.assert_not_awaited()
+
+
+async def test_paused_safari_command_is_discarded_on_resume(session):
+    session.options = VoiceOptions(control=True)
+    session.client.call.side_effect = [1, True, 2, True, True]
+    await utterance(session, "computer please open safari")
+    assert "safety resume" in session.speech.synthesize.call_args.args[0]
+    session.client.safety_status.return_value.state = "ready"
+    session.client.open_app.assert_not_awaited()
+    await utterance(session, "computer please open safari")
+    session.client.open_app.assert_awaited_once_with("safari")
+    session.client.resume.assert_not_awaited()
