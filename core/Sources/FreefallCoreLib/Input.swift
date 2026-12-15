@@ -368,9 +368,12 @@ public final class InputController: @unchecked Sendable {
                 else {
                     throw RPCError(code: RPCErrorCode.inputFailed, message: "Failed to construct keyboard CGEvent.")
                 }
+                down.flags = []
+                up.flags = []
                 down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
                 up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
                 postTagged(down)
+                usleep(3_000)
                 postTagged(up)
             }
 

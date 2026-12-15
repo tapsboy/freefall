@@ -188,9 +188,10 @@ public final class AccessibilityInspector: @unchecked Sendable {
         var truncated = false
         var visitedNodes = 0
         let maxVisitedNodes = max(maxElements * 12, 2000)
+        let deadline = CFAbsoluteTimeGetCurrent() + 1.5
 
         func walk(_ element: AXUIElement, depth: Int) {
-            if results.count >= maxElements || visitedNodes >= maxVisitedNodes {
+            if results.count >= maxElements || visitedNodes >= maxVisitedNodes || CFAbsoluteTimeGetCurrent() >= deadline {
                 truncated = true
                 return
             }

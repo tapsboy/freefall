@@ -81,7 +81,10 @@ public final class CoreController: @unchecked Sendable {
             }
             switch transition.state {
             case .yielded:
-                self.overlay.setMode(.yielded, message: "freefall · Yielded to You (\(transition.reason))")
+                // Coach Mode never takes over the cursor, so keep coaching HUD intact when the user moves the mouse.
+                if self.overlay.currentMode() != .coaching {
+                    self.overlay.setMode(.yielded, message: "freefall · Yielded to You (\(transition.reason))")
+                }
             case .stopped:
                 self.overlay.setMode(.stopped, message: "freefall · Stopped (\(transition.reason))")
                 // Auto-dismiss red flash after a short beat so the screen returns clean.
@@ -242,6 +245,20 @@ public final class CoreController: @unchecked Sendable {
                 }
                 try accessibility.pressElement(id: elemId)
                 return .success(id: request.id, result: .object(["pressed": .int(elemId)]))
+
+            // MARK: App Launching
+            case "app.open":
+                guard input.safetyState == .ready else {
+                    let code = input.safetyState == .yielded ? RPCErrorCode.yielded : RPCErrorCode.stopped
+                    throw RPCError(code: code, message: "Cannot open application while safety state is \(input.safetyState.rawValue).")
+                }
+                guard let appName = (params.string("name") ?? params.string("app"))?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !appName.isEmpty
+                else {
+                    throw RPCError(code: RPCErrorCode.invalidParams, message: "app.open requires non-empty string 'name'.")
+                }
+                let opened = try await AppLauncher.openAndActivate(name: appName)
+                return .success(id: request.id, result: try JSONValue.fromEncodable(opened))
 
             // MARK: Input
             case "input.move":

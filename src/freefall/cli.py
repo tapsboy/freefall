@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
+import select
+import sys
 from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated, Any
@@ -781,6 +784,250 @@ def safety_watch_cmd(
         _run(_inner())
     except KeyboardInterrupt:
         console.print("\n[dim]Stopped watching.[/dim]")
+
+
+# ----------------------------------------------------------------------
+# coach & run (Phase 2: Open-Weights Vision Agent)
+# ----------------------------------------------------------------------
+
+
+async def _wait_for_enter_or_stop(prompt_text: str, stop_event: asyncio.Event | None = None) -> str | None:
+    """Polls stdin non-blockingly with `select`, returning `None` immediately if `stop_event` fires."""
+    if prompt_text:
+        sys.stdout.write(prompt_text)
+        sys.stdout.flush()
+
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            return None
+
+        try:
+            readable, _, _ = select.select([sys.stdin], [], [], 0.0)
+        except (OSError, ValueError, io.UnsupportedOperation, AttributeError):
+            if stop_event is not None:
+                await stop_event.wait()
+                return None
+            return ""
+
+        if readable:
+            line = sys.stdin.readline()
+            return "" if line == "" else line.rstrip("\r\n")
+
+        if stop_event is not None:
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=0.05)
+                return None
+            except asyncio.TimeoutError:
+                continue
+        else:
+            await asyncio.sleep(0.05)
+
+
+def _print_agent_step(step: int, turn: Any, executed: tuple[str, ...]) -> None:
+    stats = f"{turn.latency_ms:.0f} ms"
+    if turn.tokens_per_sec:
+        stats += f" · {turn.tokens_per_sec:.1f} tok/s"
+    console.print(f"\n[bold cyan]Step {step}[/bold cyan] [dim]({stats})[/dim]")
+    console.print(f"  {turn.explanation}")
+    if getattr(turn, "parse_error", False) and getattr(turn, "raw_text", ""):
+        preview = " ".join(str(turn.raw_text).split())
+        if len(preview) > 160:
+            preview = preview[:157] + "..."
+        console.print(f"  [dim]raw: {preview}[/dim]")
+    if executed:
+        console.print(f"  [green]→[/green] {', '.join(executed)}")
+
+
+def _print_agent_result(res: Any) -> None:
+    style = "green" if res.status == "completed" else ("yellow" if res.status in ("declined", "max_steps") else "red")
+    console.print(
+        Panel(
+            f"[bold]Status:[/bold] [{style}]{res.status}[/{style}]\n"
+            f"[bold]Steps:[/bold] {res.steps}\n"
+            f"[bold]Summary:[/bold] {res.summary}",
+            title=f"freefall {res.mode}",
+            border_style=style,
+        )
+    )
+
+
+@app.command()
+def coach(
+    goal: Annotated[str, typer.Argument(help="Question or task to guide visually without touching your cursor.")],
+    profile: Annotated[
+        str,
+        typer.Option("--profile", "-p", help="Model preset: fast (2B), balanced (4B), smart (35B-A3B), or gui (UI-TARS)."),
+    ] = "fast",
+    model: Annotated[
+        str | None,
+        typer.Option("--model", "-m", help="Explicit Hugging Face MLX model repo ID (overrides --profile)."),
+    ] = None,
+    follow: Annotated[
+        bool,
+        typer.Option("--follow", "-f", help="Keep watching screen changes and advance guidance step-by-step."),
+    ] = False,
+    no_wait: Annotated[
+        bool,
+        typer.Option("--no-wait", help="Auto-clear annotations after 15s instead of waiting for Enter."),
+    ] = False,
+    max_steps: Annotated[int, typer.Option("--max-steps", help="Maximum guidance turns in --follow mode.")] = 10,
+    exclude: Annotated[
+        list[str] | None,
+        typer.Option("--exclude", help="Bundle ID(s) to exclude from ScreenCaptureKit capture."),
+    ] = None,
+    max_dim: Annotated[int, typer.Option("--max-dim", help="Max downscaled screenshot dimension in pixels.")] = 1440,
+    trace_dir: Annotated[
+        Path | None,
+        typer.Option("--trace-dir", help="Optional directory to save per-step screenshots and JSON traces."),
+    ] = None,
+    socket: SocketOpt = None,
+) -> None:
+    """Coach Mode: watch your screen and draw live annotations without clicking or typing."""
+    from freefall.agent import AgentConfig, FreefallAgent
+    from freefall.brain import MLXVLMBrain, resolve_model_id
+
+    try:
+        model_id = resolve_model_id(model=model, profile=profile)
+    except ValueError as exc:
+        err_console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+    async def _inner() -> None:
+        console.print(f"[bold yellow]Coach Mode[/bold yellow] · model=[cyan]{model_id}[/cyan]")
+        brain = MLXVLMBrain(model_id)
+        cfg = AgentConfig(
+            max_steps=max_steps,
+            max_dimension=max_dim,
+            follow=follow,
+            excluded_bundle_ids=tuple(exclude or ()),
+            trace_dir=trace_dir,
+        )
+
+        async def _wait_dismiss(_turn: Any, stop_event: asyncio.Event) -> None:
+            console.print("[dim]Annotations active on screen — press Enter (or Esc×2) to clear.[/dim]")
+            await _wait_for_enter_or_stop("", stop_event)
+
+        try:
+            async with FreefallClient(socket_path=socket, auto_start=True) as client:
+                agent = FreefallAgent(
+                    client,
+                    brain,
+                    cfg,
+                    on_step=_print_agent_step,
+                    on_coach_wait=None if (follow or no_wait) else _wait_dismiss,
+                    on_status=lambda msg: console.print(f"[dim]{msg}[/dim]"),
+                )
+                result = await agent.coach(goal)
+                _print_agent_result(result)
+        finally:
+            await brain.close()
+
+    try:
+        _run(_inner())
+    except KeyboardInterrupt:
+        console.print("\n[dim]Coach stopped.[/dim]")
+
+
+@app.command()
+def run(
+    goal: Annotated[str, typer.Argument(help="Desktop task for freefall to execute autonomously.")],
+    profile: Annotated[
+        str,
+        typer.Option("--profile", "-p", help="Model preset: fast (2B), balanced (4B), smart (35B-A3B), or gui (UI-TARS)."),
+    ] = "fast",
+    model: Annotated[
+        str | None,
+        typer.Option("--model", "-m", help="Explicit Hugging Face MLX model repo ID (overrides --profile)."),
+    ] = None,
+    max_steps: Annotated[int, typer.Option("--max-steps", help="Maximum perceive/act iterations.")] = 15,
+    yes: Annotated[
+        bool,
+        typer.Option("--yes", "-y", help="Skip interactive confirmation prompts for destructive guardrails."),
+    ] = False,
+    no_fast_path: Annotated[
+        bool,
+        typer.Option("--no-fast-path", help="Disable deterministic zero-VLM fast-path for trivial commands."),
+    ] = False,
+    exclude: Annotated[
+        list[str] | None,
+        typer.Option("--exclude", help="Bundle ID(s) to exclude from ScreenCaptureKit capture."),
+    ] = None,
+    max_dim: Annotated[int, typer.Option("--max-dim", help="Max downscaled screenshot dimension in pixels.")] = 1440,
+    trace_dir: Annotated[
+        Path | None,
+        typer.Option("--trace-dir", help="Optional directory to save per-step screenshots and JSON traces."),
+    ] = None,
+    socket: SocketOpt = None,
+) -> None:
+    """Autonomous Mode: perceive -> plan/batch -> guardrail -> act -> verify."""
+    from freefall.agent import AgentConfig, FreefallAgent
+    from freefall.brain import MLXVLMBrain, resolve_model_id
+
+    try:
+        model_id = resolve_model_id(model=model, profile=profile)
+    except ValueError as exc:
+        err_console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+    async def _inner() -> None:
+        console.print(f"[bold cyan]Autonomous Run[/bold cyan] · model=[cyan]{model_id}[/cyan] · Esc×2 to stop")
+        brain = MLXVLMBrain(model_id)
+        cfg = AgentConfig(
+            max_steps=max_steps,
+            max_dimension=max_dim,
+            auto_approve=yes,
+            enable_fast_path=not no_fast_path,
+            excluded_bundle_ids=tuple(exclude or ()),
+            trace_dir=trace_dir,
+        )
+
+        async def _confirm(action: Any, decision: Any) -> bool:
+            reasons_txt = "\n".join(f"• {r}" for r in decision.reasons)
+            console.print(
+                Panel(
+                    f"[bold]Proposed action:[/bold] [cyan]{action.summary()}[/cyan]\n"
+                    + (f"[bold]Target label:[/bold] {decision.target_label}\n" if decision.target_label else "")
+                    + f"\n{reasons_txt}",
+                    title="Destructive Action Guardrail",
+                    border_style="yellow",
+                )
+            )
+            return await asyncio.to_thread(typer.confirm, "Allow this action?", default=False)
+
+        agent_holder: list[FreefallAgent] = []
+
+        async def _on_yield(reason: str) -> bool:
+            console.print(
+                f"\n[bold yellow]Yielded to you[/bold yellow] ({reason}). "
+                "Press [bold]Enter[/bold] to resume, or type [bold]q[/bold] (or Esc×2) to stop."
+            )
+            stop_ev = agent_holder[0]._stop_event if agent_holder else None
+            reply = await _wait_for_enter_or_stop("", stop_ev)
+            if reply is None:
+                return False
+            return reply.strip().lower() not in ("q", "quit", "stop", "n", "no")
+
+        try:
+            async with FreefallClient(socket_path=socket, auto_start=True) as client:
+                agent = FreefallAgent(
+                    client,
+                    brain,
+                    cfg,
+                    on_confirm=_confirm,
+                    on_yield=_on_yield,
+                    on_step=_print_agent_step,
+                    on_status=lambda msg: console.print(f"[dim]{msg}[/dim]"),
+                )
+                agent_holder.append(agent)
+                result = await agent.run(goal)
+                _print_agent_result(result)
+        finally:
+            await brain.close()
+
+    try:
+        _run(_inner())
+    except KeyboardInterrupt:
+        console.print("\n[dim]Run interrupted.[/dim]")
 
 
 if __name__ == "__main__":

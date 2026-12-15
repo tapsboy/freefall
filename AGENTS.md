@@ -48,8 +48,12 @@ macOS uses three incompatible coordinate systems:
 * Prune the accessibility tree in Swift to interactive/meaningful nodes (roles, titles, bounds, enabled/focused state) before sending over IPC.
 
 ### F. MLX GPU Isolation & Swappable Brain
-* **Never run concurrent MLX GPU inference across threads in one Python process.** When voice is added (Phase 3), run audio models (`Silero VAD`, `Whisper`, `Kokoro`) either in a separate process or on CPU/ONNX/CoreML so they cannot contend with or crash the VLM Metal stream.
-* Keep all model loading, prompting, and output parsing behind a clean `Brain` protocol in `src/freefall/brain/`. The agent loop and `freefall-core` must remain agnostic to whether the backend is `mlx-vlm` (`Qwen3-VL`, `UI-TARS`), a native omni model (`Qwen3-Omni`), or a remote/test mock backend.
+* **Never run concurrent MLX GPU inference across threads in one Python process.** `MLXVLMBrain` serializes all `mlx-vlm` loading and generation through a single-worker `ThreadPoolExecutor(max_workers=1)`. When voice is added (Phase 3), run audio models (`Silero VAD`, `Whisper`, `Kokoro`) either in a separate process or on CPU/ONNX/CoreML so they cannot contend with or crash the VLM Metal stream.
+* Keep all model loading, prompting, `0–1000` coordinate normalization, and output parsing behind the `Brain` protocol in `src/freefall/brain/`. Interactive GUI turns force `enable_thinking: false` and cap generation at ~384 tokens for low latency.
+* Preset `MODEL_PROFILES` (`fast`: `Qwen3-VL-2B-Instruct-4bit`, `balanced`: `Qwen3-VL-4B-Instruct-4bit`, `smart`: `Qwen4-35B-A3B-4bit`, `gui`: `UI-TARS-1.5-7B-4bit`) are overrideable via `--model <hf-repo>`, and `MockBrain` enables 100% offline tests.
+* **Agent Loop Hygiene (`src/freefall/agent.py`, `src/freefall/fastpath.py`):** Trivial single-step commands (`open <app>`, `scroll`, `type`, `press`) hit a deterministic zero-VLM fast-path; VLM runs enforce consecutive duplicate-action suppression, an 8-turn sliding observation window, and `AXUIElement` bounds snapping in `coach` mode.
+
+* **Notes smoke test:** Follow the README from a TCC-granted terminal after restarting the daemon. Verify the editor contents independently of model completion. Keep focused elements within the prompt budget and limit `ax_before` trace metadata to focused and AX-targeted nodes without text values. Never commit screenshots or local traces.
 
 ### G. Guardrails
 * Destructive-action confirmation must not rely *solely* on `AXUIElement` labels (which miss icon-only buttons and web canvases). Combine:
@@ -74,7 +78,7 @@ Unless profiling demonstrates a concrete bottleneck, keep these simple:
 * **Target Dev Machine:** Apple Silicon (M5 Pro, 48 GB unified memory, macOS 27+, Swift 6.4+).
 * **Python:** Managed with `uv`, pinned to **Python 3.12** (`.python-version`) to ensure clean MLX/audio wheel compatibility (avoid bleeding-edge Python 3.15+):
   * Sync: `uv sync`
-  * Run CLI: `uv run freefall <command>` (`doctor`, `daemon`, `inspect`, `annotate`, `act`, `safety`)
+  * Run CLI: `uv run freefall <command>` (`doctor`, `daemon`, `inspect`, `annotate`, `act`, `safety`, `coach`, `run`)
   * Test: `uv run pytest -v`
   * **AsyncIO UDS Buffer Note:** Always pass a large `limit` (16 MiB in `src/freefall/client.py`) to `asyncio.open_unix_connection` so base64-encoded JPEG frames (~100–250 KB) never hit asyncio's 64 KiB default line limit.
 * **Swift:** Standard Swift Package Manager in `core/` (split into `FreefallCoreLib`, executable `freefall-core`, and `FreefallCoreTests`; zero external dependencies):
@@ -90,7 +94,7 @@ Unless profiling demonstrates a concrete bottleneck, keep these simple:
 ## 5. Planned Milestones
 
 1. **Phase 1:** `freefall-core` Swift sidecar + Python UDS client + CLI (`inspect`, `annotate`, `act`) + Yield/Stop verification.
-2. **Phase 2:** Swappable `mlx-vlm` Brain + `coach` mode (annotations only) + `run` mode (autonomous loop + batching + guardrails).
-3. **Phase 3:** Isolated voice worker (`freefall voice`) with barge-in + native omni model evaluation.
+2. **Phase 2:** Swappable `mlx-vlm` Brain (`MODEL_PROFILES` + `0–1000` adapter) + zero-VLM fast-path + `coach` mode (AX-snapped annotations) + `run` mode (autonomous loop + batching + 3-layer guardrails).
+3. **Phase 3:** Isolated voice worker (`freefall voice`) leading with decoupled `VAD + Whisper + VLM + Kokoro` + ~220 ms speech-onset screenshot/AX prefetch + barge-in (and optional omni evaluation).
 4. **Phase 4:** OSS release polish (setup guide, privacy presets, benchmarks, demos).
 5. **Phase 5:** Open-source project landing page.

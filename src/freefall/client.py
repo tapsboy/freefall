@@ -432,6 +432,9 @@ class FreefallClient:
     async def ax_press(self, element_id: int) -> None:
         await self.call("ax.press", {"id": element_id})
 
+    async def open_app(self, name: str) -> dict[str, Any]:
+        return dict(await self.call("app.open", {"name": name}))
+
     async def move(self, x: float, y: float) -> None:
         await self.call("input.move", {"x": x, "y": y})
 
