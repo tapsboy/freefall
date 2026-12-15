@@ -138,18 +138,26 @@ def doctor(
         if not health.permissions.screen_recording:
             missing.append(
                 "• [bold]Screen Recording:[/bold] System Settings → Privacy & Security → "
-                "Screen & System Audio Recording → add your terminal app and/or [cyan]freefall-core[/cyan]."
+                "Screen & System Audio Recording → enable your terminal app (or [cyan]freefall-core[/cyan]).\n"
+                '  [dim]open "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"[/dim]'
             )
-        if not health.permissions.accessibility or not health.event_tap_active:
+        if not health.permissions.accessibility:
             missing.append(
                 "• [bold]Accessibility:[/bold] System Settings → Privacy & Security → "
-                "Accessibility → enable your terminal app and/or [cyan]freefall-core[/cyan]."
+                "Accessibility → enable your terminal app (or [cyan]freefall-core[/cyan]).\n"
+                '  [dim]open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"[/dim]'
+            )
+        elif not health.event_tap_active:
+            missing.append(
+                "• [bold]Input Monitoring (CGEventTap):[/bold] Accessibility is granted, but the event tap could not start. "
+                "Enable your terminal app (or [cyan]freefall-core[/cyan]) under Privacy & Security → Input Monitoring.\n"
+                '  [dim]open "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"[/dim]'
             )
         if missing:
             console.print(
                 Panel(
                     "\n".join(missing)
-                    + "\n\nAfter toggling permissions, restart the sidecar with: [bold]freefall daemon stop && freefall doctor[/bold]",
+                    + "\n\nAfter toggling permissions, restart the sidecar with: [bold]uv run freefall daemon stop && uv run freefall doctor[/bold]",
                     title="macOS Permissions Needed",
                     border_style="yellow",
                 )

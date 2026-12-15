@@ -115,14 +115,25 @@ public final class InputController: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
 
-        guard let tap = CGEvent.tapCreate(
+        // Try `.listenOnly` first (uses Input Monitoring if granted). If unavailable while
+        // Accessibility is granted, fall back to `.defaultTap` returning events untouched so
+        // users only need Screen Recording + Accessibility permissions.
+        let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
             options: .listenOnly,
             eventsOfInterest: eventsMask,
             callback: callback,
             userInfo: userInfo
-        ) else {
+        ) ?? CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: eventsMask,
+            callback: callback,
+            userInfo: userInfo
+        )
+        guard let tap else {
             return false
         }
 
