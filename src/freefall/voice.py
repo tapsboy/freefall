@@ -253,8 +253,6 @@ class VoiceLoop:
     async def command(self, goal, generation):
         if (await self.client.safety_status()).state != "ready":
             return "Control is paused. Run freefall safety resume in a terminal, then repeat your command."
-        if not await self.confirm(f"Run task: {goal}", generation):
-            return "Task cancelled."
 
         async def approve_risk(action, decision):
             detail = f"type {action.text!r}" if action.kind == "type" else action.summary()
@@ -267,10 +265,16 @@ class VoiceLoop:
             replace(self.agent.config, auto_approve=False, trace_dir=None),
             on_confirm=approve_risk,
         )
+        # Phase III-B: bind the reviewed target first, so the approval cannot move to another one.
+        approved = await runner.bind_voice_command(goal)
+        if approved.refusal:
+            return "Task cancelled. The target could not be verified."
+        if not await self.confirm(f"Run task: {goal}", generation):
+            return "Task cancelled."
         self.controlling = True
         exec_start = time.monotonic()
         try:
-            result = await runner.run_voice_command(goal)
+            result = await runner.run_voice_command(goal, approved)
         finally:
             self.controlling = False
             if self.options.metrics:
