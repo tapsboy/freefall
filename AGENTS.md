@@ -10,6 +10,7 @@ This file captures the architectural invariants, engineering trade-offs, and wor
 * **Beginner-Friendly macOS Layer:** Keep the native Swift sidecar (`core/`) small, well-commented, and buildable with `swift build`—no Xcode GUI project required.
 * **Incremental Vertical Slices:** Every milestone must leave the repository in a functional, demoable state. Avoid building large speculative abstractions before they are exercised end-to-end.
 * **Living Documentation:** When a phase ships or an architectural assumption changes (e.g., IPC schema, model backend, CLI commands), update `README.md` and `AGENTS.md` in the same commit or PR.
+* **Pull Request Workflow (Required):** Never commit or push directly to `main`. Every change—code, tests, or documentation—must be developed on a descriptive branch (e.g., `feat/...`, `fix/...`, `docs/...`) and submitted as a Pull Request against `main`.
 
 ---
 
