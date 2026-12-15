@@ -1,0 +1,21 @@
+# Swift / Xcode
+core/.build/
+core/.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+
+# macOS & runtime
+.DS_Store
+*.sock
+*.pid

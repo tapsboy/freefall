@@ -72,9 +72,12 @@ Unless profiling demonstrates a concrete bottleneck, keep these simple:
 
 * **Target Dev Machine:** Apple Silicon (M5 Pro, 48 GB unified memory, macOS 27+, Swift 6.4+).
 * **Python:** Managed with `uv`, pinned to **Python 3.12 or 3.13** (avoid bleeding-edge Python 3.15+ until MLX/audio wheels catch up).
-* **Swift:** Standard Swift Package Manager in `core/`:
-  * Build: `swift build` (inside `core/`)
-  * Test: `swift test` (inside `core/`)
+* **Swift:** Standard Swift Package Manager in `core/` (split into `FreefallCoreLib`, executable `freefall-core`, and `FreefallCoreTests`; zero external dependencies):
+  * Build: `swift build --package-path core` (outputs `core/.build/debug/freefall-core`)
+  * Test: `swift test --package-path core`
+  * Run directly: `core/.build/debug/freefall-core --socket ~/Library/Caches/freefall/core.sock`
+  * **Default UDS Path:** `$FREEFALL_SOCKET` or `~/Library/Caches/freefall/core.sock` (permissions `0600`).
+  * **Client Connection Note:** When auto-launching `freefall-core`, wait for a successful UDS `connect()` + `health` check (or the `listening on` stderr banner) rather than checking `os.path.exists(sock_path)`, in case a stale socket file exists from a prior `SIGKILL`.
 * **macOS TCC Permissions Tip:** Rebuilding an unsigned Swift binary can invalidate Screen Recording / Accessibility grants in macOS System Settings. When testing locally, sign `freefall-core` with a consistent local signing identity or keep the binary at a stable path.
 
 ---

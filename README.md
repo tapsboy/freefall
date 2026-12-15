@@ -2,7 +2,7 @@
 
 **A local-first, open-weights real-time desktop agent for macOS (Apple Silicon), inspired by OpenAI Skydive.**
 
-> **Project Status:** Pre-Phase 1 (Architecture & Design). This repository is being built incrementally in public-ready vertical slices. Docs and diagrams will evolve as we learn and ship each phase.
+> **Project Status:** Phase 1a complete (`freefall-core` native Swift sidecar built & verified). Next up: Phase 1b (Python UDS client & CLI). Docs and diagrams evolve as each phase ships.
 
 ---
 
@@ -83,22 +83,31 @@ flowchart TB
 freefall/
 ├── README.md
 ├── AGENTS.md
-├── pyproject.toml              # Python project & dependencies (uv, Python 3.12+)
-├── core/                       # Native Swift Package (freefall-core)
+├── pyproject.toml                   # Python project & dependencies (Phase 1b: uv, Python 3.12+)
+├── core/                            # Native Swift Package (freefall-core)
 │   ├── Package.swift
-│   └── Sources/FreefallCore/
-│       ├── main.swift          # AppKit RunLoop entrypoint
-│       ├── Server.swift        # Unix Domain Socket JSON-RPC server
-│       ├── Capture.swift       # ScreenCaptureKit capture + dHash + app exclusion
-│       ├── Accessibility.swift # Pruned AXUIElement tree + Electron a11y toggle
-│       ├── Input.swift         # Tagged CGEvent injector + CGEventTap Yield/Stop
-│       └── Overlay.swift       # Transparent click-through NSWindow HUD & annotations
-└── src/freefall/               # Python orchestrator
-    ├── client.py               # Async UDS client to freefall-core
-    ├── brain/                  # Pluggable open-weight model backends (mlx-vlm, omni)
-    ├── agent.py                # Perceive -> Plan -> Guardrail -> Act/Annotate loop
-    ├── voice.py                # Isolated voice pipeline + barge-in (Phase 3)
-    └── cli.py                  # CLI: inspect, annotate, coach, run, voice
+│   ├── Sources/
+│   │   ├── FreefallCoreLib/
+│   │   │   ├── Protocol.swift       # Sendable JSONValue & NDJSON JSON-RPC types
+│   │   │   ├── Coordinates.swift    # Retina / top-left logical / AppKit coordinate mapper
+│   │   │   ├── DHash.swift          # 64-bit perceptual difference hash (9x8 grayscale)
+│   │   │   ├── TakeoverStateMachine.swift # Pure Yield / Double-Esc Stop state machine
+│   │   │   ├── Capture.swift        # ScreenCaptureKit snapshots + SCStream + HUD/app exclusion
+│   │   │   ├── Accessibility.swift  # Pruned AXUIElement tree + Electron a11y + AXPress
+│   │   │   ├── Input.swift          # Tagged CGEvent injector (0x46524545) + CGEventTap
+│   │   │   ├── Overlay.swift        # Transparent click-through NSWindow HUD & annotations
+│   │   │   ├── Server.swift         # Dependency-free Unix Domain Socket JSON-RPC server
+│   │   │   └── CoreController.swift # RPC method router & safety transition coordinator
+│   │   └── freefall-core/
+│   │       └── main.swift           # Accessory NSApplication entrypoint (--socket, signals)
+│   └── Tests/FreefallCoreTests/
+│       └── FreefallCoreTests.swift  # Coordinate, dHash, takeover & live UDS integration tests
+└── src/freefall/                    # Python orchestrator (Phase 1b+)
+    ├── client.py                    # Async UDS client to freefall-core
+    ├── brain/                       # Pluggable open-weight model backends (mlx-vlm, omni)
+    ├── agent.py                     # Perceive -> Plan -> Guardrail -> Act/Annotate loop
+    ├── voice.py                     # Isolated voice pipeline + barge-in (Phase 3)
+    └── cli.py                       # CLI: inspect, annotate, coach, run, voice
 ```
 
 ---
@@ -108,8 +117,8 @@ freefall/
 Every phase is scoped to leave `freefall` as a working, demoable tool:
 
 * [ ] **Phase 1 — Native Engine & Safety (`freefall-core` + CLI)**
-  * Swift sidecar with `ScreenCaptureKit` capture, `dHash`, `AXUIElement` snapshot, tagged `CGEvent` injection, `CGEventTap` **Yield** (mouse) / **Hard Stop** (double-`Esc`), and transparent `NSWindow` HUD with drawing primitives.
-  * Python async UDS client + CLI (`freefall inspect`, `freefall annotate`, `freefall act`).
+  * [x] **1a:** Swift sidecar (`freefall-core`) with `ScreenCaptureKit` capture, `dHash`, `AXUIElement` snapshot/`AXPress`, tagged `CGEvent` injection, `CGEventTap` **Yield** (mouse) / **Hard Stop** (double-`Esc`), transparent `NSWindow` HUD with drawing primitives, and unit + live UDS tests.
+  * [ ] **1b:** Python async UDS client + CLI (`freefall inspect`, `freefall annotate`, `freefall act`).
 * [ ] **Phase 2 — Open-Weights Vision Agent (`coach` & `run` modes)**
   * Pluggable `Brain` backend (`mlx-vlm` with fast open GUI VLMs such as `Qwen3-VL` / `UI-TARS`), multi-action batching, and destructive-action confirmation gates.
   * **Coach Mode** (`freefall coach "..."`): live on-screen annotations with zero mouse/keyboard control.
