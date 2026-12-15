@@ -160,6 +160,8 @@ Every phase is scoped to leave `freefall` as a working, demoable tool:
   * Isolated voice worker (keeping audio off the MLX GPU stream) with sub-200ms barge-in, plus evaluation of native omni models (e.g., `Qwen3-Omni-30B-A3B`) vs. decoupled `VAD + Whisper + Kokoro`.
 * [ ] **Phase 4 — Open-Source Polish & Benchmarks**
   * Permission setup & local code-signing guide, privacy app-exclusion presets, model benchmarks on Apple Silicon, and recorded demos.
+* [ ] **Phase 5 — Logo & Landing Page**
+  * Brand identity and logo assets (`freefall` wordmark & icon) plus a clean open-source project landing page showcasing live demos, architecture, and quickstart.
 
 ---
 

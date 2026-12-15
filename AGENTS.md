@@ -92,3 +92,4 @@ Unless profiling demonstrates a concrete bottleneck, keep these simple:
 2. **Phase 2:** Swappable `mlx-vlm` Brain + `coach` mode (annotations only) + `run` mode (autonomous loop + batching + guardrails).
 3. **Phase 3:** Isolated voice worker (`freefall voice`) with barge-in + native omni model evaluation.
 4. **Phase 4:** OSS release polish (setup guide, privacy presets, benchmarks, demos).
+5. **Phase 5:** Brand identity, logo assets, and open-source project landing page.
