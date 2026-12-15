@@ -429,8 +429,21 @@ class FreefallClient:
         res = await self.call("ax.element_at", {"x": x, "y": y})
         return AXElement.from_dict(res) if res is not None else None
 
-    async def ax_press(self, element_id: int) -> None:
-        await self.call("ax.press", {"id": element_id})
+    async def ax_press(self, element_id: int, *, expect: dict[str, Any] | None = None) -> None:
+        await self.call("ax.press", _with_expect({"id": element_id}, expect))
+
+    async def ax_target(
+        self, *, x: float | None = None, y: float | None = None, id: int | None = None
+    ) -> dict[str, Any]:
+        """Observe the frontmost app, focused window and control, and an optional target element.
+
+        Unlike `ax_snapshot`, this never replaces the element-id cache used by `ax_press`.
+        """
+        params = {k: v for k, v in (("x", x), ("y", y), ("id", id)) if v is not None}
+        return dict(await self.call("ax.target", params))
+
+    async def app_activate(self, pid: int) -> dict[str, Any]:
+        return dict(await self.call("app.activate", {"pid": pid}))
 
     async def open_app(self, name: str) -> dict[str, Any]:
         return dict(await self.call("app.open", {"name": name}))
@@ -447,6 +460,7 @@ class FreefallClient:
         clicks: int = 1,
         modifiers: list[str] | None = None,
         show_reticle: bool = True,
+        expect: dict[str, Any] | None = None,
     ) -> None:
         params: dict[str, Any] = {
             "x": x,
@@ -457,7 +471,7 @@ class FreefallClient:
         }
         if modifiers:
             params["modifiers"] = modifiers
-        await self.call("input.click", params)
+        await self.call("input.click", _with_expect(params, expect))
 
     async def drag(
         self,
@@ -468,17 +482,21 @@ class FreefallClient:
         *,
         duration_ms: int = 250,
         button: str = "left",
+        expect: dict[str, Any] | None = None,
     ) -> None:
         await self.call(
             "input.drag",
-            {
-                "fromX": from_x,
-                "fromY": from_y,
-                "toX": to_x,
-                "toY": to_y,
-                "durationMs": duration_ms,
-                "button": button,
-            },
+            _with_expect(
+                {
+                    "fromX": from_x,
+                    "fromY": from_y,
+                    "toX": to_x,
+                    "toY": to_y,
+                    "durationMs": duration_ms,
+                    "button": button,
+                },
+                expect,
+            ),
         )
 
     async def scroll(
@@ -488,22 +506,25 @@ class FreefallClient:
         delta_y: int = 0,
         x: float | None = None,
         y: float | None = None,
+        expect: dict[str, Any] | None = None,
     ) -> None:
         params: dict[str, Any] = {"deltaX": delta_x, "deltaY": delta_y}
         if x is not None:
             params["x"] = x
         if y is not None:
             params["y"] = y
-        await self.call("input.scroll", params)
+        await self.call("input.scroll", _with_expect(params, expect))
 
-    async def type_text(self, text: str, *, delay_ms: int = 8) -> None:
-        await self.call("input.type", {"text": text, "delayMs": delay_ms})
+    async def type_text(self, text: str, *, delay_ms: int = 8, expect: dict[str, Any] | None = None) -> None:
+        await self.call("input.type", _with_expect({"text": text, "delayMs": delay_ms}, expect))
 
-    async def press_key(self, key: str, *, modifiers: list[str] | None = None) -> None:
+    async def press_key(
+        self, key: str, *, modifiers: list[str] | None = None, expect: dict[str, Any] | None = None
+    ) -> None:
         params: dict[str, Any] = {"key": key}
         if modifiers:
             params["modifiers"] = modifiers
-        await self.call("input.key", params)
+        await self.call("input.key", _with_expect(params, expect))
 
     async def set_overlay_mode(self, mode: str, *, message: str | None = None) -> None:
         params: dict[str, Any] = {"mode": mode}
@@ -583,3 +604,10 @@ class FreefallClient:
 
     async def shutdown(self) -> None:
         await self.call("shutdown")
+
+
+def _with_expect(params: dict[str, Any], expect: dict[str, Any] | None) -> dict[str, Any]:
+    """Attach a Phase III-B target expectation; `freefall-core` verifies it before injecting input."""
+    if expect is not None:
+        params["expect"] = expect
+    return params

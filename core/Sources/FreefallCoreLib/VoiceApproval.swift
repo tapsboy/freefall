@@ -78,6 +78,12 @@ extension VoiceSession {
         guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
               core.input.beginApproval() else { return "Approval unavailable or already pending." }
 
+        // Phase III-B: the user reviews the target that is focused now. A document, window or
+        // focused-control switch inside the same app cancels the approval instead of carrying
+        // it over to whatever is in front afterwards.
+        let focusAtStart = core.accessibility.focusIdentity()
+        var tick = 0
+
         var prompt = ""
         defer {
             core.input.endApproval()
@@ -92,6 +98,11 @@ extension VoiceSession {
                   prompt.isEmpty || core.overlay.isShowingApproval(prompt),
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
                   let approval = core.input.pendingApproval, approval.phase != .cancelled else { return "Approval cancelled." }
+            tick += 1
+            if tick % 6 == 0 || approval.phase == .approved,
+               core.accessibility.focusIdentity() != focusAtStart {
+                return "The window, document or focused control changed during review. Approval cancelled."
+            }
             if approval.phase == .approved { return "approved" }
             let updated = "\(approval.phase.rawValue) · Move mouse to cancel\n\(text)"
             if prompt != updated {

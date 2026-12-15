@@ -282,33 +282,8 @@ public final class AccessibilityInspector: @unchecked Sendable {
             )
         }
 
-        let systemWide = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(systemWide, Self.messagingTimeoutSeconds)
-
-        var hitElement: AXUIElement?
-        let status = AXUIElementCopyElementAtPosition(systemWide, Float(x), Float(y), &hitElement)
-        guard status == .success, let rawElement = hitElement else {
+        guard let target = Self.hitElement(x: x, y: y) else {
             return nil
-        }
-
-        AXUIElementSetMessagingTimeout(rawElement, Self.messagingTimeoutSeconds)
-
-        // If the exact hit is a static label/image inside a clickable button/link, surface the parent button.
-        var target = rawElement
-        let initialRole = Self.copyStringAttribute(rawElement, attribute: kAXRoleAttribute) ?? ""
-        if !Self.interactiveRoles.contains(initialRole) {
-            var current = rawElement
-            for _ in 0..<3 {
-                guard let parent = Self.copyElementAttribute(current, attribute: kAXParentAttribute) else {
-                    break
-                }
-                let parentRole = Self.copyStringAttribute(parent, attribute: kAXRoleAttribute) ?? ""
-                if Self.interactiveRoles.contains(parentRole) {
-                    target = parent
-                    break
-                }
-                current = parent
-            }
         }
 
         let role = Self.copyStringAttribute(target, attribute: kAXRoleAttribute) ?? "AXUnknown"
@@ -355,6 +330,137 @@ public final class AccessibilityInspector: @unchecked Sendable {
                 message: "AXPress failed for element id \(id) (AXError \(err.rawValue))."
             )
         }
+    }
+
+    // MARK: - Target Verification (Phase III-B)
+
+    /// Observes the frontmost app, focused window, focused control and the element an action
+    /// targets. Reads but never replaces the `ax.snapshot` cache, so element ids stay valid.
+    public func observeTarget(_ query: TargetQuery) throws -> TargetObservation {
+        guard Self.hasAccessibilityPermission() else {
+            throw RPCError(code: RPCErrorCode.targetUnverified, message: "Accessibility permission is required to verify the target.")
+        }
+        guard let frontApp = NSWorkspace.shared.frontmostApplication else {
+            throw RPCError(code: RPCErrorCode.targetUnverified, message: "No frontmost application.")
+        }
+        let pid = frontApp.processIdentifier
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, Self.messagingTimeoutSeconds)
+
+        var windowTitle: String?
+        var windowFrame: AXRect?
+        if let window = Self.copyElementAttribute(appElement, attribute: kAXFocusedWindowAttribute) {
+            AXUIElementSetMessagingTimeout(window, Self.messagingTimeoutSeconds)
+            windowTitle = Self.copyStringAttribute(window, attribute: kAXTitleAttribute)
+            windowFrame = Self.copyFrame(window)
+        }
+        let focused = Self.copyElementAttribute(appElement, attribute: kAXFocusedUIElementAttribute)
+            .flatMap(Self.targetElement)
+
+        var element: TargetElement?
+        if let id = query.id {
+            guard let ref = cacheLock.withLock({ $0[id] }), let resolved = Self.targetElement(ref.element) else {
+                throw RPCError(code: RPCErrorCode.targetUnverified, message: "Element \(id) can no longer be read.")
+            }
+            element = resolved
+        } else if let x = query.x, let y = query.y {
+            guard let hit = Self.hitElement(x: x, y: y), let resolved = Self.targetElement(hit) else {
+                throw RPCError(code: RPCErrorCode.targetUnverified, message: "No readable element at the target point.")
+            }
+            element = resolved
+        }
+
+        return TargetObservation(
+            pid: pid,
+            bundleId: frontApp.bundleIdentifier,
+            windowTitle: windowTitle,
+            windowFrame: windowFrame,
+            focused: focused,
+            element: element
+        )
+    }
+
+    /// Opaque identity of the frontmost app's focused window and control, compared with `CFEqual`.
+    /// Used while an approval prompt is visible to notice document, window or focus switches.
+    public struct FocusIdentity: @unchecked Sendable, Equatable {
+        let pid: Int32?
+        let window: AXUIElement?
+        let control: AXUIElement?
+
+        public static func == (a: FocusIdentity, b: FocusIdentity) -> Bool {
+            a.pid == b.pid && same(a.window, b.window) && same(a.control, b.control)
+        }
+
+        private static func same(_ a: AXUIElement?, _ b: AXUIElement?) -> Bool {
+            switch (a, b) {
+            case (nil, nil): return true
+            case let (a?, b?): return CFEqual(a, b)
+            default: return false
+            }
+        }
+    }
+
+    public func focusIdentity() -> FocusIdentity {
+        guard Self.hasAccessibilityPermission(), let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else {
+            return FocusIdentity(pid: nil, window: nil, control: nil)
+        }
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, Self.messagingTimeoutSeconds)
+        return FocusIdentity(
+            pid: pid,
+            window: Self.copyElementAttribute(appElement, attribute: kAXFocusedWindowAttribute),
+            control: Self.copyElementAttribute(appElement, attribute: kAXFocusedUIElementAttribute)
+        )
+    }
+
+    /// The element under a point, promoted to its clickable parent when the hit is a label or image.
+    private static func hitElement(x: Double, y: Double) -> AXUIElement? {
+        let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, messagingTimeoutSeconds)
+
+        var hitElement: AXUIElement?
+        let status = AXUIElementCopyElementAtPosition(systemWide, Float(x), Float(y), &hitElement)
+        guard status == .success, let rawElement = hitElement else {
+            return nil
+        }
+
+        AXUIElementSetMessagingTimeout(rawElement, messagingTimeoutSeconds)
+
+        // If the exact hit is a static label/image inside a clickable button/link, surface the parent button.
+        var target = rawElement
+        let initialRole = copyStringAttribute(rawElement, attribute: kAXRoleAttribute) ?? ""
+        if !interactiveRoles.contains(initialRole) {
+            var current = rawElement
+            for _ in 0..<3 {
+                guard let parent = copyElementAttribute(current, attribute: kAXParentAttribute) else {
+                    break
+                }
+                let parentRole = copyStringAttribute(parent, attribute: kAXRoleAttribute) ?? ""
+                if interactiveRoles.contains(parentRole) {
+                    target = parent
+                    break
+                }
+                current = parent
+            }
+        }
+
+        return target
+    }
+
+    private static func targetElement(_ element: AXUIElement) -> TargetElement? {
+        AXUIElementSetMessagingTimeout(element, messagingTimeoutSeconds)
+        guard let role = copyStringAttribute(element, attribute: kAXRoleAttribute), let frame = copyFrame(element) else {
+            return nil
+        }
+        var pid: pid_t = 0
+        let label = nonEmpty(copyStringAttribute(element, attribute: kAXTitleAttribute))
+            ?? nonEmpty(copyStringAttribute(element, attribute: kAXDescriptionAttribute))
+        return TargetElement(
+            pid: AXUIElementGetPid(element, &pid) == .success ? pid : nil,
+            role: role,
+            label: label,
+            frame: frame
+        )
     }
 
     // MARK: - Low-Level AX Helpers

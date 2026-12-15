@@ -322,6 +322,12 @@ struct UDSIntegrationTests {
         #expect(blockedResp.ok == false)
         #expect(blockedResp.error?.code == RPCErrorCode.stopped)
 
+        // Phase III-B: Stop keeps precedence over target verification.
+        let expect: JSONValue = .object(["query": .object([:]), "target": .object([:])])
+        try sendRequest(RPCRequest(id: "3b", method: "input.type", params: ["text": .string("x"), "expect": expect]))
+        let (stoppedTyping, _) = try readResponse(matching: "3b")
+        #expect(stoppedTyping.error?.code == RPCErrorCode.stopped)
+
         let allEvents = stopEvents + blockedEvents
         #expect(allEvents.contains(where: { $0.event == "safety.state_changed" }))
 
@@ -343,6 +349,14 @@ struct UDSIntegrationTests {
         let (resumeResp, _) = try readResponse(matching: "5")
         #expect(resumeResp.ok == true)
         #expect(resumeResp.result?.objectValue?.string("state") == "ready")
+
+        // Phase III-B: a malformed expectation is refused before any input is injected.
+        try sendRequest(RPCRequest(id: "5b", method: "input.type", params: ["text": .string("x"), "expect": expect]))
+        let (malformed, _) = try readResponse(matching: "5b")
+        #expect(malformed.error?.code == RPCErrorCode.invalidParams)
+        try sendRequest(RPCRequest(id: "5c", method: "app.activate", params: ["pid": .int(-1)]))
+        let (badPid, _) = try readResponse(matching: "5c")
+        #expect(badPid.error?.code == RPCErrorCode.invalidParams)
 
         // Clean stop & verify socket file removed
         await MainActor.run {

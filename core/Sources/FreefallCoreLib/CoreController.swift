@@ -123,6 +123,29 @@ public final class CoreController: @unchecked Sendable {
         server?.broadcastEvent(RPCEvent(event: "safety.state_changed", data: payload))
     }
 
+    // MARK: - Stale-Target Protection (Phase III-B)
+
+    /// Refuses an approved action whose target changed after review. Runs immediately before
+    /// input is injected. Requests without `expect` are unaffected. Safety state is checked
+    /// first so Yield and Stop keep their own error codes.
+    private func verifyExpectedTarget(_ params: [String: JSONValue]) throws {
+        guard let raw = params["expect"] else { return }
+        guard input.safetyState == .ready else {
+            let code = input.safetyState == .yielded ? RPCErrorCode.yielded : RPCErrorCode.stopped
+            throw RPCError(code: code, message: "Cannot act while safety state is \(input.safetyState.rawValue).")
+        }
+        let expectation = try TargetGuard.decode(raw)
+        let observed: TargetObservation
+        do {
+            observed = try accessibility.observeTarget(expectation.query)
+        } catch let error as RPCError {
+            throw RPCError(code: RPCErrorCode.targetUnverified, message: error.message)
+        }
+        if let reason = TargetGuard.mismatch(expected: expectation.target, observed: observed) {
+            throw RPCError(code: RPCErrorCode.targetChanged, message: reason)
+        }
+    }
+
     // MARK: - JSON-RPC Dispatch
 
     private func handleRequest(_ request: RPCRequest, context: RPCClientContext) async -> RPCResponse {
@@ -258,7 +281,13 @@ public final class CoreController: @unchecked Sendable {
                     return .success(id: request.id, result: .null)
                 }
 
+            case "ax.target":
+                let query = TargetQuery(x: params.double("x"), y: params.double("y"), id: params.int("id"))
+                let observed = try accessibility.observeTarget(query)
+                return .success(id: request.id, result: try JSONValue.fromEncodable(observed))
+
             case "ax.press":
+                try verifyExpectedTarget(params)
                 guard input.safetyState == .ready else {
                     let code = input.safetyState == .yielded ? RPCErrorCode.yielded : RPCErrorCode.stopped
                     throw RPCError(code: code, message: "Cannot press AX element while safety state is \(input.safetyState.rawValue).")
@@ -283,6 +312,18 @@ public final class CoreController: @unchecked Sendable {
                 let opened = try await AppLauncher.openAndActivate(name: appName)
                 return .success(id: request.id, result: try JSONValue.fromEncodable(opened))
 
+            case "app.activate":
+                guard input.safetyState == .ready else {
+                    let code = input.safetyState == .yielded ? RPCErrorCode.yielded : RPCErrorCode.stopped
+                    throw RPCError(code: code, message: "Cannot activate application while safety state is \(input.safetyState.rawValue).")
+                }
+                guard let pid = params.int("pid"),
+                      let app = NSRunningApplication(processIdentifier: pid_t(pid)) else {
+                    throw RPCError(code: RPCErrorCode.invalidParams, message: "app.activate requires the pid of a running application.")
+                }
+                let activated = app.activate()
+                return .success(id: request.id, result: .object(["activated": .bool(activated)]))
+
             // MARK: Input
             case "input.move":
                 guard let x = params.double("x"), let y = params.double("y") else {
@@ -302,6 +343,7 @@ public final class CoreController: @unchecked Sendable {
                 let clicks = params.int("clicks") ?? 1
                 let modifiers = params.stringArray("modifiers") ?? []
                 let showReticle = params.bool("showReticle") ?? true
+                try verifyExpectedTarget(params)
 
                 if showReticle {
                     await MainActor.run {
@@ -327,6 +369,7 @@ public final class CoreController: @unchecked Sendable {
                 let durationMs = params.int("durationMs") ?? 250
                 let buttonStr = params.string("button") ?? "left"
                 let button = MouseButtonKind(rawValue: buttonStr.lowercased()) ?? .left
+                try verifyExpectedTarget(params)
                 try input.drag(fromX: fx, fromY: fy, toX: tx, toY: ty, durationMs: durationMs, button: button)
                 return .success(id: request.id, result: .object(["ok": .bool(true)]))
 
@@ -335,6 +378,7 @@ public final class CoreController: @unchecked Sendable {
                 let y = params.double("y")
                 let dx = params.int("deltaX") ?? 0
                 let dy = params.int("deltaY") ?? 0
+                try verifyExpectedTarget(params)
                 try input.scroll(x: x, y: y, deltaX: dx, deltaY: dy)
                 return .success(id: request.id, result: .object(["deltaX": .int(dx), "deltaY": .int(dy)]))
 
@@ -343,6 +387,7 @@ public final class CoreController: @unchecked Sendable {
                     throw RPCError(code: RPCErrorCode.invalidParams, message: "input.type requires string 'text'.")
                 }
                 let delayMs = params.int("delayMs") ?? 8
+                try verifyExpectedTarget(params)
                 try input.typeText(text, delayMs: delayMs)
                 return .success(id: request.id, result: .object(["length": .int(text.count)]))
 
@@ -351,6 +396,7 @@ public final class CoreController: @unchecked Sendable {
                     throw RPCError(code: RPCErrorCode.invalidParams, message: "input.key requires string 'key'.")
                 }
                 let modifiers = params.stringArray("modifiers") ?? []
+                try verifyExpectedTarget(params)
                 try input.pressKey(key: key, modifiers: modifiers)
                 return .success(id: request.id, result: .object(["key": .string(key)]))
 

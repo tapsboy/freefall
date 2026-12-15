@@ -71,6 +71,12 @@ macOS uses three incompatible coordinate systems:
   1. Target `AXUIElement` title/role inspection (*Delete*, *Send*, *Pay*, *Purchase*, *Remove*).
   2. Model-emitted `risk` / `requires_confirmation` flag.
   3. Command pattern checks (`rm`, `sudo`, `git push --force`, etc.) when typing into terminal apps.
+* **Stale-approval protection (Phase III-B).** An approval covers the target that was on screen when it was requested, not whatever is in front later:
+  * Before asking, observe the target with `ax.target` (frontmost app, focused window, focused control and the element at the point or cached id) and compare it with the planning snapshot. A change since planning drops the batch and re-plans without asking. An unreadable target ends the task.
+  * `voice.confirm` cancels when the focused window or control identity changes during review (`CFEqual`, checked about every 200 ms and on release).
+  * Send the observation as `expect` with the input RPC. `freefall-core` re-observes immediately before injecting and returns `TARGET_CHANGED` or `TARGET_UNVERIFIED` without acting. Yield and Stop keep precedence over target errors.
+  * Never call `ax.snapshot` to revalidate: it renumbers the shared element cache that `ax.press` ids refer to. `ax.target` reads the cache without replacing it.
+  * Only `freefall run` (terminal confirmation) may reactivate the approved app with `app.activate` before the same verification. Voice approval never reactivates apps.
 
 ---
 

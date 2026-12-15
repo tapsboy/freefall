@@ -979,6 +979,8 @@ def run(
             enable_fast_path=not no_fast_path,
             excluded_bundle_ids=tuple(exclude or ()),
             trace_dir=trace_dir,
+            # Answering in this terminal moves focus away from the target app.
+            restore_target_after_confirm=True,
         )
 
         async def _confirm(action: Any, decision: Any) -> bool:
