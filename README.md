@@ -30,47 +30,48 @@ Cloud computer-use agents have shown that real-time audio-visual desktop control
 ```mermaid
 flowchart TB
     subgraph macOS["macOS Desktop"]
+        direction LR
         Apps["Applications & Windows"]
         HID["Physical Mouse & Keyboard"]
     end
 
     subgraph Core["freefall-core (Native Swift Sidecar)"]
-        SC["Capture.swift\nScreenCaptureKit (GPU downscale, dHash)\nExcludes HUD + private apps"]
-        AX["Accessibility.swift\nPruned AXUIElement tree\n+ Electron a11y support"]
-        Input["Input.swift\nCGEvent injection (tagged)\nCGEventTap: Yield / 2x Esc Stop"]
-        HUD["Overlay.swift\nClick-through NSWindow\nEdge glow + circle/arrow/label"]
-        IPC["Server.swift\nUnix Domain Socket (JSON-RPC)"]
+        SC["Capture.swift<br/>ScreenCaptureKit + dHash<br/>Excludes HUD & private apps"]
+        AX["Accessibility.swift<br/>Pruned AXUIElement tree<br/>Electron a11y + AXPress"]
+        HUD["Overlay.swift<br/>Click-through NSWindow<br/>Edge glow + annotations"]
+        Input["Input.swift<br/>Tagged CGEvent (0x46524545)<br/>CGEventTap: Yield / 2x Esc"]
+        IPC["Server.swift<br/>Unix Domain Socket (JSON-RPC)"]
+
+        SC --> IPC
+        AX --> IPC
+        HUD <--> IPC
+        Input <--> IPC
     end
 
     subgraph Py["freefall (Python Orchestrator)"]
-        Client["client.py\nAsync UDS Client"]
-        Loop["agent.py\nPerceive -> Plan/Batch -> Act/Annotate"]
-        Guard["Guardrails\nAX + Model risk check\nConfirm destructive actions"]
-        Brain["brain/\nSwappable Open-Weight Backend\n(mlx-vlm, future Qwen3-Omni)"]
-        Voice["voice.py (Phase 3)\nIsolated Voice Worker\nVAD + ASR + TTS / Barge-in"]
+        Client["client.py<br/>Async UDS Client"]
+        Loop["agent.py<br/>Perceive · Plan · Act · Annotate"]
+        Brain["brain/<br/>Swappable Open-Weight Model<br/>(mlx-vlm / Qwen3-Omni)"]
+        Guard["Guardrails<br/>AX + Model risk check<br/>Destructive action gate"]
+        Voice["voice.py (Phase 3)<br/>Isolated Voice Worker<br/>VAD + ASR + TTS / Barge-in"]
+
+        Client <--> Loop
+        Loop <--> Brain
+        Loop <--> Guard
+        Loop <--> Voice
     end
 
     Apps -->|"Live frames"| SC
-    Apps -->|"UI hierarchy"| AX
+    Apps -->|"UI tree"| AX
+    Apps <-.->|"Visual overlay"| HUD
+    Apps <-->|"Synthetic input"| Input
     HID -->|"Hardware events"| Input
-    Input -->|"Synthetic input"| Apps
-    HUD -.->|"Visual overlay"| Apps
 
-    SC --> IPC
-    AX --> IPC
-    Input <--> IPC
-    HUD <-- IPC
-
-    IPC <-->|"Local Unix Socket\n(JSON-RPC + downscaled frames)"| Client
-    Client <--> Loop
-    Loop <--> Brain
-    Loop --> Guard
-    Guard --> Client
-    Voice <-->|"Transcripts & Barge-in"| Loop
+    IPC <-->|"Unix Domain Socket (0600)<br/>JSON-RPC + downscaled JPEG"| Client
 ```
 
 ### Key Design Choices
-* **Why Swift + Python instead of PyObjC?** Fighting the GIL and AppKit `RunLoop` from Python makes `ScreenCaptureKit`, `CGEventTap`, and `NSWindow` brittle. Putting ~6 focused Swift files in `core/` keeps macOS APIs rock-solid and leaves Python free for AI orchestration.
+* **Why Swift + Python instead of PyObjC?** Fighting the GIL and AppKit `RunLoop` from Python makes `ScreenCaptureKit`, `CGEventTap`, and `NSWindow` brittle. Keeping a small, dependency-free Swift package in `core/` makes macOS APIs rock-solid and leaves Python free for AI orchestration.
 * **Normalized Coordinates at the Boundary:** macOS mixes backing pixels (`SCStream`), top-left logical points (`AXUIElement`/`CGEvent`), and bottom-left logical points (`NSWindow`). `freefall-core` handles all conversions so Python works in one canonical coordinate space.
 * **HUD Self-Exclusion:** `SCContentFilter` always excludes `freefall-core`'s own windows so HUD animations and annotations never trigger false frame diffs or confuse the vision model.
 * **No Premature Complexity:** We rely on `ScreenCaptureKit`'s built-in GPU downscaling (no custom Metal shaders), simple UDS framing (no complex POSIX `shm` ring buffers), and a single swappable model backend before considering multi-model routing or action caching.
