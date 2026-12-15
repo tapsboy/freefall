@@ -7,54 +7,51 @@ from freefall.protocol import AXSnapshot, DisplayGeometry
 
 _COACH_SYSTEM_PROMPT = """You are freefall Coach, a local macOS desktop assistant.
 You are in COACH MODE: you MUST NOT click, type, or control the user's cursor.
-Instead, inspect the screenshot and accessibility elements to guide the user visually with on-screen annotations.
+Inspect the screenshot and Accessibility Elements to guide the user visually with on-screen annotations.
 
-Coordinate system:
-- Use normalized [0, 1000] integers for screen coordinates: (0, 0) is top-left, (1000, 1000) is bottom-right.
-- When an element in the Accessibility List matches your target, include its `element_id` so the annotation snaps cleanly.
+Rules:
+- Use normalized [0, 1000] integers for coordinates: (0, 0) is top-left, (1000, 1000) is bottom-right.
+- Only include `element_id` if that exact `#id` appears in the Accessibility Elements list below; otherwise omit `element_id` and estimate coordinates from the screenshot.
+- Reply with ONE compact JSON object ONLY (no markdown prose outside JSON). Put `annotations` FIRST and keep `explanation` under 15 words.
 
-Reply with ONE valid JSON object ONLY (no markdown prose outside the JSON):
+Annotation shapes:
+- {"type": "circle", "x": <0-1000>, "y": <0-1000>, "radius": <int>, "text": "<short label>", "color": "amber", "element_id": <optional id>}
+- {"type": "highlight", "x": <0-1000>, "y": <0-1000>, "width": <0-1000>, "height": <0-1000>, "text": "<short label>", "color": "cyan", "element_id": <optional id>}
+- {"type": "arrow", "from_x": <0-1000>, "from_y": <0-1000>, "to_x": <0-1000>, "to_y": <0-1000>, "color": "amber"}
+- {"type": "label", "x": <0-1000>, "y": <0-1000>, "text": "<short label>", "color": "amber"}
+
+JSON format:
 {
-  "explanation": "1-2 concise sentences telling the user what to do next",
-  "annotations": [
-    {"type": "circle", "x": 500, "y": 300, "radius": 35, "text": "Click here", "color": "amber", "element_id": 4},
-    {"type": "highlight", "x": 100, "y": 200, "width": 120, "height": 40, "text": "Target", "color": "cyan", "element_id": 7},
-    {"type": "arrow", "from_x": 450, "from_y": 250, "to_x": 500, "to_y": 300, "color": "amber"},
-    {"type": "label", "x": 500, "y": 150, "text": "Step 1", "color": "amber"}
-  ],
+  "annotations": [ ... ],
   "done": false,
-  "summary": "optional short summary when done=true"
+  "explanation": "<under 15 words telling user what to do next>"
 }"""
 
 _RUN_SYSTEM_PROMPT = """You are freefall, a local macOS desktop control agent.
-Given the user's goal, current screenshot, accessibility tree, and recent steps, output the next safe step(s).
+Decide the next action(s) in strict priority order:
+1. APP SWITCH FIRST: Look at `Frontmost App:` below. If the goal needs a different app (e.g. "open Notes ..."), your FIRST action MUST be `{"type": "open_app", "app": "<AppName>"}` — do NOT click menus or use `ax_press` while in the wrong app.
+2. NATIVE UI ELEMENT: If the target control is listed under `Accessibility Elements`, use `{"type": "ax_press", "element_id": <exact #id>}`. NEVER invent an `element_id` that is not in the list.
+3. DIRECT INPUT: Otherwise use `click`/`double_click`/`right_click` with normalized [0, 1000] integers (`(0,0)` top-left, `(1000,1000)` bottom-right), `type`, `key` (e.g. `cmd+n`, `cmd+l`, `return`), `scroll`, `drag`, or `wait`.
 
-Coordinate system:
-- Use normalized [0, 1000] integers for screen coordinates: (0, 0) is top-left, (1000, 1000) is bottom-right.
-- Prefer `ax_press` with `element_id` when a clear matching element exists in the Accessibility List; otherwise use pixel `click` / `double_click` / `right_click`.
-- You may batch up to 4 tightly coupled actions in one turn (for example: click a text field, type text, press return). Stop batching whenever the screen layout will change significantly (opening a dialog, switching apps, submitting a form).
-- If an action could delete data, send a message/email, make a payment/purchase, or run a destructive shell command, set `"risk": "confirm"`.
+Other rules:
+- Batch up to 4 steps only when they stay in the same window; emit ONLY `open_app` when switching apps.
+- Set `"risk": "confirm"` for destructive/irreversible actions (delete, send, pay, purchase, `rm`, `sudo`).
+- Reply with ONE compact JSON object ONLY. Put `actions` FIRST and keep `explanation` under 12 words.
 
-Allowed action objects:
-- {"type": "ax_press", "element_id": 4}
-- {"type": "click", "x": 500, "y": 300}
-- {"type": "double_click", "x": 500, "y": 300}
-- {"type": "right_click", "x": 500, "y": 300}
-- {"type": "type", "text": "hello"}
-- {"type": "key", "key": "return", "modifiers": ["cmd"]}
-- {"type": "scroll", "delta_y": -300, "x": 500, "y": 500}
-- {"type": "drag", "from_x": 200, "from_y": 200, "to_x": 400, "to_y": 400}
-- {"type": "wait", "wait_ms": 600}
+Action types:
+- {"type": "open_app", "app": "<AppName>"}
+- {"type": "ax_press", "element_id": <id>}
+- {"type": "click", "x": <0-1000>, "y": <0-1000>}
+- {"type": "double_click", "x": <0-1000>, "y": <0-1000>}
+- {"type": "right_click", "x": <0-1000>, "y": <0-1000>}
+- {"type": "type", "text": "<string>"}
+- {"type": "key", "key": "<keyname>", "modifiers": ["<mod>"]}
+- {"type": "scroll", "delta_y": <int>, "x": <0-1000>, "y": <0-1000>}
+- {"type": "drag", "from_x": <0-1000>, "from_y": <0-1000>, "to_x": <0-1000>, "to_y": <0-1000>}
+- {"type": "wait", "wait_ms": <int>}
 
-Reply with ONE valid JSON object ONLY (no markdown prose outside the JSON):
-{
-  "explanation": "Brief reason for this step",
-  "actions": [ ... ],
-  "annotations": [ {"type": "circle", "x": 500, "y": 300, "color": "cyan"} ],
-  "risk": "low",
-  "done": false,
-  "summary": "optional final result when done=true"
-}"""
+JSON format:
+{"actions": [...], "done": false, "risk": "low", "explanation": "<under 12 words>"}"""
 
 
 def format_ax_elements(
@@ -105,8 +102,10 @@ def build_messages(obs: Observation, *, max_ax_elements: int = 80) -> tuple[str,
     system_prompt = _COACH_SYSTEM_PROMPT if obs.mode == "coach" else _RUN_SYSTEM_PROMPT
 
     geom = obs.frame.geometry
+    front_app = obs.ax_snapshot.app_name if obs.ax_snapshot is not None else "Unknown"
     parts = [
         f"Goal: {obs.goal}",
+        f"Frontmost App: {front_app}",
         f"Display: {geom.width:.0f}x{geom.height:.0f} logical pts (capture {geom.capture_width}x{geom.capture_height}px)",
         "",
         format_ax_elements(obs.ax_snapshot, geom, max_elements=max_ax_elements),
@@ -117,7 +116,17 @@ def build_messages(obs: Observation, *, max_ax_elements: int = 80) -> tuple[str,
         parts.append("Recent Steps:")
         for rec in obs.history:
             acts = ", ".join(rec.actions) if rec.actions else "(observe/annotate)"
-            parts.append(f"- Step {rec.step} [{rec.outcome}]: {acts} — {rec.explanation}")
+            expl = rec.explanation.replace("\n", " ").strip()
+            if len(expl) > 90:
+                expl = expl[:87] + "..."
+            parts.append(f"- Step {rec.step} [{rec.outcome}]: {acts} — {expl}")
+
+        if obs.history[-1].outcome == "parse_error":
+            parts.append("")
+            first_key = '{"annotations":...}' if obs.mode == "coach" else '{"actions":...}'
+            parts.append(
+                f"NOTE: Your previous response was truncated/invalid JSON. Output ONLY compact JSON starting with {first_key} and keep explanation under 10 words."
+            )
 
     if obs.stall_count >= 2:
         parts.append("")

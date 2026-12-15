@@ -15,7 +15,9 @@ from freefall.brain import (
     Action,
     AnnotationSpec,
     MockBrain,
+    Observation,
     PlanTurn,
+    StepRecord,
     build_messages,
     logical_to_norm1000,
     norm1000_to_logical,
@@ -23,9 +25,10 @@ from freefall.brain import (
     resolve_model_id,
     snap_annotation_to_ax,
 )
+from freefall.brain.prompts import _COACH_SYSTEM_PROMPT, _RUN_SYSTEM_PROMPT
 from freefall.cli import app
 from freefall.client import FreefallClient
-from freefall.fastpath import match_fast_path
+from freefall.fastpath import match_fast_path, split_leading_open_app
 from freefall.guardrails import evaluate_action
 from freefall.protocol import (
     AXElement,
@@ -183,11 +186,51 @@ def test_parse_plan_turn_variants_and_coach_safety() -> None:
     assert coach_turn.done is True
     assert coach_turn.explanation == "Click the Save button."
 
-    # Malformed text fallback
-    bad_turn = parse_plan_turn("<think>hmm</think>Sorry, I could not find the button.", geometry=geom, mode="run")
+    # Truncated / malformed JSON fallback sets parse_error=True and never leaks raw JSON into explanation
+    truncated = '{"explanation": "The goal is to open Notes and click'
+    bad_turn = parse_plan_turn(truncated, geometry=geom, mode="run")
     assert bad_turn.actions == ()
     assert bad_turn.done is False
-    assert "could not find" in bad_turn.explanation
+    assert bad_turn.parse_error is True
+    assert "{" not in bad_turn.explanation
+    assert bad_turn.raw_text == truncated
+
+    # open_app action parsing + strict shell-safe validation + hallucinated ax_press ID dropped
+    open_turn = parse_plan_turn(
+        '{"actions": [{"type": "open_app", "app": "Notes"}, {"type": "open_app", "app": "Notes; rm -rf /"}, {"type": "ax_press", "element_id": 999}], "done": false, "explanation": "Open Notes"}',
+        geometry=geom,
+        ax_snapshot=ax,
+        mode="run",
+    )
+    assert open_turn.parse_error is False
+    assert len(open_turn.actions) == 1
+    assert open_turn.actions[0].kind == "open_app"
+    assert open_turn.actions[0].app == "Notes"
+    assert open_turn.actions[0].summary() == "open_app(Notes)"
+
+
+def test_prompts_have_no_fake_examples_and_add_parse_error_hint() -> None:
+    assert "Click here" not in _COACH_SYSTEM_PROMPT
+    assert '"element_id": 4' not in _COACH_SYSTEM_PROMPT
+    assert '"element_id": 4' not in _RUN_SYSTEM_PROMPT
+
+    obs = Observation(
+        goal="open Notes",
+        mode="run",
+        frame=_sample_frame(),
+        history=(
+            StepRecord(
+                step=1,
+                mode="run",
+                explanation="Model output was truncated or not valid JSON.",
+                actions=(),
+                dhash_before="0000000000000000",
+                outcome="parse_error",
+            ),
+        ),
+    )
+    _, user_prompt = build_messages(obs)
+    assert "truncated/invalid JSON" in user_prompt
 
 
 # ----------------------------------------------------------------------
@@ -297,6 +340,58 @@ def test_fast_path_matching() -> None:
     assert match_fast_path("open Notes and write a grocery list") is None
     assert match_fast_path("scroll down then click Save") is None
     assert match_fast_path("find the export button") is None
+
+    # Leading open-<App> prefix extraction for compound goals
+    assert split_leading_open_app("open Notes and write a quick hello") == ("Notes", "write a quick hello")
+    assert split_leading_open_app("launch Safari, go to github.com") == ("Safari", "go to github.com")
+    assert split_leading_open_app("open Notes") is None
+    assert split_leading_open_app("click Save and exit") is None
+
+
+async def test_leading_open_app_prefix_executes_before_vlm(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _StubClient:
+        async def configure_capture(self, **kwargs: Any) -> dict[str, Any]:
+            return {}
+
+        async def resume(self) -> dict[str, Any]:
+            return {"state": "ready", "eventTapActive": False}
+
+        async def set_overlay_mode(self, mode: str, *, message: str | None = None) -> None:
+            pass
+
+        async def clear_annotations(self) -> None:
+            pass
+
+        async def snapshot(self, *, include_image: bool = True) -> CapturedFrame:
+            return _sample_frame(dhash="1111111111111111")
+
+        async def ax_snapshot(self, **kwargs: Any) -> AXSnapshot:
+            return _sample_ax(app_name="Notes", bundle_id="com.apple.Notes")
+
+        async def events(self):
+            if False:
+                yield None
+
+    dispatched: list[Action] = []
+    brain = MockBrain([PlanTurn(explanation="Done.", done=True, summary="Wrote hello.")])
+    agent = FreefallAgent(
+        _StubClient(),  # type: ignore[arg-type]
+        brain,
+        AgentConfig(max_steps=5, settle_delay_s=0.0, enable_fast_path=True),
+    )
+
+    async def _fake_dispatch(action: Action) -> None:
+        dispatched.append(action)
+
+    monkeypatch.setattr(agent, "_dispatch_action", _fake_dispatch)
+    res = await agent.run("open Notes and write a quick hello")
+
+    assert res.status == "completed"
+    assert len(dispatched) == 1
+    assert dispatched[0].kind == "open_app" and dispatched[0].app == "Notes"
+    assert len(brain.observations) == 1
+    assert brain.observations[0].goal == "write a quick hello"
+    assert brain.observations[0].history[0].outcome == "fast_path"
 
 
 # ----------------------------------------------------------------------

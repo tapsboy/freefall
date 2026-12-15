@@ -20,8 +20,8 @@ class MLXVLMBrain:
         self,
         model_id: str,
         *,
-        max_tokens: int = 384,
-        temperature: float = 0.1,
+        max_tokens: int = 512,
+        temperature: float = 0.0,
         verbose: bool = False,
     ) -> None:
         self.model_id = model_id
@@ -46,7 +46,9 @@ class MLXVLMBrain:
         from mlx_vlm.utils import load_config
 
         model, processor = mlx_vlm.load(self.model_id)
-        config = load_config(self.model_id)
+        config = getattr(model, "config", None)
+        if config is None:
+            config = load_config(self.model_id)
 
         self._mlx_vlm = mlx_vlm
         self._apply_chat_template = apply_chat_template
@@ -130,6 +132,7 @@ class MLXVLMBrain:
             actions=parsed.actions,
             annotations=parsed.annotations,
             done=parsed.done,
+            parse_error=parsed.parse_error,
             summary=parsed.summary,
             risk=parsed.risk,
             raw_text=raw_text,

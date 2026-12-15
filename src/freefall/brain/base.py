@@ -65,6 +65,7 @@ class Action:
     """A single desktop control action in canonical logical display points."""
 
     kind: Literal[
+        "open_app",
         "click",
         "double_click",
         "right_click",
@@ -76,6 +77,7 @@ class Action:
         "ax_press",
         "wait",
     ]
+    app: str | None = None
     x: float | None = None
     y: float | None = None
     from_x: float | None = None
@@ -101,6 +103,7 @@ class Action:
 
         return (
             self.kind,
+            self.app,
             _q(self.x),
             _q(self.y),
             _q(self.from_x),
@@ -117,6 +120,8 @@ class Action:
 
     def summary(self) -> str:
         """Human-readable single-line description for logs and confirmation prompts."""
+        if self.kind == "open_app":
+            return f"open_app({self.app})"
         if self.kind in ("click", "double_click", "right_click", "move"):
             if self.x is not None and self.y is not None:
                 return f"{self.kind}({self.x:.0f}, {self.y:.0f})"
@@ -173,6 +178,7 @@ class PlanTurn:
     actions: tuple[Action, ...] = ()
     annotations: tuple[AnnotationSpec, ...] = ()
     done: bool = False
+    parse_error: bool = False
     summary: str | None = None
     risk: RiskLevel = "low"
     raw_text: str = ""
@@ -300,8 +306,11 @@ def snap_annotation_to_ax(
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.DOTALL | re.IGNORECASE)
 
+_OPEN_APP_NAME_RE = re.compile(r"^[A-Za-z0-9 ._-]{1,50}$")
+
 _ALLOWED_ACTIONS = frozenset(
     {
+        "open_app",
         "click",
         "double_click",
         "right_click",
@@ -426,7 +435,20 @@ def _parse_action(
     if raw_kind not in _ALLOWED_ACTIONS:
         return None
 
+    app_name: str | None = None
+    if raw_kind == "open_app":
+        raw_app = str(item.get("app") or item.get("name") or item.get("text") or "").strip()
+        if not _OPEN_APP_NAME_RE.match(raw_app):
+            return None
+        app_name = raw_app
+
     elem_id = _as_int(item.get("element_id") if "element_id" in item else item.get("id"))
+    if raw_kind == "ax_press":
+        if elem_id is None:
+            return None
+        if ax_snapshot is not None and _find_ax_element(ax_snapshot, elem_id) is None:
+            return None
+
     x, y = _convert_point(_as_float(item.get("x")), _as_float(item.get("y")), geom, coord_space)
 
     if (x is None or y is None) and elem_id is not None and raw_kind in ("click", "double_click", "right_click", "move"):
@@ -445,6 +467,7 @@ def _parse_action(
 
     return Action(
         kind=raw_kind,  # type: ignore[arg-type]
+        app=app_name,
         x=x,
         y=y,
         from_x=fx,
@@ -475,6 +498,12 @@ def _parse_annotation(
         return None
 
     elem_id = _as_int(item.get("element_id") if "element_id" in item else item.get("id"))
+    if raw_kind == "ax_press":
+        if elem_id is None:
+            return None
+        if ax_snapshot is not None and _find_ax_element(ax_snapshot, elem_id) is None:
+            return None
+
     x, y = _convert_point(_as_float(item.get("x")), _as_float(item.get("y")), geom, coord_space)
     w, h = _convert_size(_as_float(item.get("width")), _as_float(item.get("height")), geom, coord_space)
     fx, fy = _convert_point(_as_float(item.get("from_x") or item.get("fromX")), _as_float(item.get("from_y") or item.get("fromY")), geom, coord_space)
@@ -520,15 +549,14 @@ def parse_plan_turn(
     coord_space: CoordSpace = "norm1000",
 ) -> PlanTurn:
     """Parses raw VLM text into a validated `PlanTurn` in canonical logical coordinates."""
-    cleaned = _THINK_BLOCK_RE.sub("", raw_text).strip()
     data = _extract_json_dict(raw_text)
     if data is None:
-        fallback_msg = cleaned[:300] if cleaned else "Model returned unparseable output."
         return PlanTurn(
-            explanation=fallback_msg,
+            explanation="Model output was truncated or not valid JSON.",
             actions=(),
             annotations=(),
             done=False,
+            parse_error=True,
             raw_text=raw_text,
         )
 

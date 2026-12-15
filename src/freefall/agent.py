@@ -20,7 +20,7 @@ from freefall.brain.base import (
     snap_annotation_to_ax,
 )
 from freefall.client import FreefallClient
-from freefall.fastpath import match_fast_path
+from freefall.fastpath import match_fast_path, split_leading_open_app
 from freefall.guardrails import GuardrailDecision, evaluate_action
 from freefall.protocol import AXSnapshot, CapturedFrame, FreefallError, FreefallRPCError
 
@@ -290,7 +290,7 @@ class FreefallAgent:
                     explanation=turn.explanation,
                     actions=drawn,
                     dhash_before=frame.dhash,
-                    outcome="done" if turn.done else "guided",
+                    outcome="parse_error" if turn.parse_error else ("done" if turn.done else "guided"),
                 )
             )
 
@@ -342,16 +342,48 @@ class FreefallAgent:
         await self.client.set_overlay_mode("active")
         history: list[StepRecord] = []
 
+        effective_goal = goal
+        start_step = 1
+
         if self.config.enable_fast_path:
             fp = match_fast_path(goal)
             if fp is not None:
                 return await self._execute_fast_path(fp, history)
 
+            leading = split_leading_open_app(goal)
+            if leading is not None:
+                app_name, remaining_goal = leading
+                open_action = Action(kind="open_app", app=app_name)
+                try:
+                    await self._dispatch_action(open_action)
+                except FreefallRPCError:
+                    # Fall back to full VLM planning if the leading phrase wasn't a valid macOS app.
+                    pass
+                else:
+                    synth_turn = PlanTurn(
+                        explanation=f"Opened {app_name} directly (fast-path).",
+                        actions=(open_action,),
+                        done=False,
+                    )
+                    await self._notify_step(1, synth_turn, (open_action.summary(),))
+                    history.append(
+                        StepRecord(
+                            step=1,
+                            mode="run",
+                            explanation=f"Opened {app_name}.",
+                            actions=(open_action.summary(),),
+                            dhash_before="",
+                            outcome="fast_path",
+                        )
+                    )
+                    effective_goal = remaining_goal
+                    start_step = 2
+
         last_dhash: str | None = None
         last_action_key: tuple[Any, ...] | None = None
         stall_count = 0
 
-        for step in range(1, self.config.max_steps + 1):
+        for step in range(start_step, self.config.max_steps + 1):
             if self._stop_event.is_set() or self._safety_state == "stopped":
                 return AgentResult(
                     status="stopped",
@@ -380,7 +412,7 @@ class FreefallAgent:
             last_dhash = frame.dhash
 
             obs = Observation(
-                goal=goal,
+                goal=effective_goal,
                 mode="run",
                 frame=frame,
                 ax_snapshot=ax_snapshot,
@@ -482,6 +514,8 @@ class FreefallAgent:
                     break
 
             executed_tuple = tuple(executed)
+            if turn.parse_error and batch_outcome == "ok":
+                batch_outcome = "parse_error"
             self._write_trace(step, obs, turn, executed_tuple)
             await self._notify_step(step, turn, executed_tuple)
 
@@ -615,6 +649,22 @@ class FreefallAgent:
         return await self.on_confirm(action, decision)
 
     async def _dispatch_action(self, action: Action) -> None:
+        if action.kind == "open_app":
+            if not action.app:
+                raise FreefallRPCError("INVALID_PARAMS", "open_app requires app name.")
+            proc = await asyncio.create_subprocess_exec(
+                "open",
+                "-a",
+                action.app,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await proc.communicate()
+            if proc.returncode != 0:
+                msg = stderr.decode("utf-8", errors="replace").strip() or f"Failed to open {action.app}"
+                raise FreefallRPCError("INPUT_FAILED", msg)
+            await asyncio.sleep(0.6)
+            return
         if action.kind == "click":
             if action.x is None or action.y is None:
                 raise FreefallRPCError("INVALID_PARAMS", "click requires x and y coordinates.")

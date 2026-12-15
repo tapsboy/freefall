@@ -9,6 +9,10 @@ from freefall.brain.base import Action
 
 _COMPOUND_RE = re.compile(r"(\band\b|\bthen\b|[;,\n])", re.IGNORECASE)
 _OPEN_APP_RE = re.compile(r"^(?:open|launch)\s+([A-Za-z0-9 ._-]{1,40})$", re.IGNORECASE)
+_LEADING_OPEN_RE = re.compile(
+    r"^(?:open|launch)\s+([A-Za-z0-9 ._-]{1,40}?)(?:\s+(?:and|then)\s+|\s*,\s*)(.+)$",
+    re.IGNORECASE,
+)
 _SCROLL_RE = re.compile(r"^scroll\s+(up|down|left|right)(?:\s+(\d+))?$", re.IGNORECASE)
 _TYPE_RE = re.compile(r'^type\s+["\']?(.+?)["\']?$', re.IGNORECASE)
 _PRESS_RE = re.compile(r"^press\s+([a-z0-9+_-]+)$", re.IGNORECASE)
@@ -98,3 +102,18 @@ def match_fast_path(goal: str) -> FastPathPlan | None:
                 )
 
     return None
+
+
+def split_leading_open_app(goal: str) -> tuple[str, str] | None:
+    """Extracts a leading `open <App> and/then <rest>` prefix so the target app opens before VLM turn 1."""
+    text = goal.strip()
+    m = _LEADING_OPEN_RE.match(text)
+    if not m:
+        return None
+    app_name = m.group(1).strip()
+    remaining = m.group(2).strip()
+    if not app_name or not remaining:
+        return None
+    if re.search(r"\b(?:and|then)\b", app_name, re.IGNORECASE):
+        return None
+    return (app_name, remaining)
