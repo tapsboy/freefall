@@ -206,7 +206,8 @@ async def test_control_opt_in_and_explicit_prefix_required(session):
     await utterance(session, "Computer, please open Notes.")
     session.options = VoiceOptions(control=True)
     await utterance(session, "Computer open Notes.")
-    assert len(session.agent.brain.observations) == 2
+    assert len(session.agent.brain.observations) == 1
+    assert "repeat" in session.speech.synthesize.call_args.args[0]
     session.client.open_app.assert_not_awaited()
 
 
@@ -350,3 +351,44 @@ async def test_expired_confirmation_fails_closed(session):
     session.client.open_app.assert_not_awaited()
     session.client.resume.assert_not_awaited()
     session.speech.synthesize.assert_called_once_with("Task cancelled.")
+
+
+@pytest.mark.parametrize("text", [
+    "Computer, please open Safari.",
+    "Computer — please, open Safari!",
+    "computer please open Safari",
+])
+async def test_safari_voice_route_requires_hud_approval(session, text, capsys):
+    session.options = VoiceOptions(control=True, show_transcript=True)
+    session.client.safety_status.return_value.state = "ready"
+    session.client.call.side_effect = [1, False, True]
+    await utterance(session, text)
+    session.client.call.assert_any_await(
+        "voice.confirm", {"generation": 1, "text": "Run task: open Safari"}, timeout=14
+    )
+    session.client.open_app.assert_not_awaited()
+    assert not session.agent.brain.observations
+    output = capsys.readouterr().out
+    assert f"You [control] {text}" in output and "Freefall Task cancelled." in output
+
+
+@pytest.mark.parametrize("text", [
+    "Please open Safari.", "Computer.", "Computer, please.", "Open Safari.", "Computers open Safari."
+])
+async def test_incomplete_safari_command_requests_retry_without_acting(session, text, capsys):
+    session.options = VoiceOptions(control=True)
+    session.client.safety_status.return_value.state = "ready"
+    await utterance(session, text)
+    assert "repeat" in session.speech.synthesize.call_args.args[0]
+    assert not session.agent.brain.observations
+    assert not session.conversation
+    session.client.open_app.assert_not_awaited()
+    assert capsys.readouterr().out == ""
+
+
+async def test_transcript_is_opt_in_and_terminal_safe(session, capsys):
+    session.options = VoiceOptions(control=True, show_transcript=True)
+    await utterance(session, "How do I open Safari?\x1b[2J")
+    output = capsys.readouterr().out
+    assert "You [coach] How do I open Safari?" in output and "\x1b" not in output
+    assert "Freefall Use the menu" in output

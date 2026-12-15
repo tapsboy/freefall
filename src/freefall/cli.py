@@ -1038,6 +1038,9 @@ def voice(
     control: bool = typer.Option(False, "--control", help="Allow HUD-approved Computer commands."),
     echo_cancel: bool = typer.Option(False, "--echo-cancel", help="Enable native voice processing."),
     metrics: bool = typer.Option(False, "--metrics", help="Print local latency percentiles."),
+    show_transcript: bool = typer.Option(
+        False, "--show-transcript", help="Print recognized speech, route and replies in terminal scrollback."
+    ),
     profile: str = typer.Option("fast", "--profile", help="Vision model profile."),
     exclude: list[str] | None = typer.Option(None, "--exclude"),
     socket: SocketOpt = None,
@@ -1058,7 +1061,9 @@ def voice(
                 raise FreefallError(str(exc)) from exc
             try:
                 config = AgentConfig(excluded_bundle_ids=tuple(exclude or ()))
-                options = VoiceOptions(control=control, echo_cancel=echo_cancel, metrics=metrics)
+                options = VoiceOptions(
+                    control=control, echo_cancel=echo_cancel, metrics=metrics, show_transcript=show_transcript
+                )
                 await run_voice(FreefallAgent(client, brain, config), models, request_mic, options)
             finally:
                 await brain.close()

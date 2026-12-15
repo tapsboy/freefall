@@ -214,13 +214,19 @@ For speakers, try `uv run freefall voice --echo-cancel --metrics`. Swift request
 
 #### Optional desktop control
 
-Run `uv run freefall voice --control` in a **ready** session, then say **“Computer, please open Notes.”** Other questions stay in coach mode. The prefix is an explicit routing cue. Anyone nearby or audio from a speaker could trigger a proposal.
+Run `uv run freefall voice --control` in a **ready** session, then say **“Computer, please open Notes.”** If Freefall hears only a partial prefix or a bare command such as “open Safari”, it asks you to repeat the full request. Questions such as “How do I open Safari?” stay in coach mode. The prefix is an explicit routing cue. Anyone nearby or audio from a speaker could trigger a proposal.
 
 1. Check the full task in the HUD. To approve, press **both Shift keys together**, hold briefly, then release both within 12 seconds. Moving the mouse enough to yield, clicking, changing foreground apps or waiting cancels the proposal. Double Esc hard-stops the session.
 2. The task uses the existing fast path or autonomous agent. It takes fresh observations for planning and does not inherit the coaching conversation. The initial approval authorizes the whole task. Model risk flags, destructive AX labels and terminal command checks each trigger an additional HUD review when applicable. Never approve an unexpected task. The model and checks can miss risks.
 3. Speaking while the initial proposal is pending cancels it. New speech during autonomous execution triggers hard Stop, including during a risky step review. Actions that already happened cannot be undone. Mouse takeover stays latched. Only use `uv run freefall safety resume` manually when ready to rearm.
 
 For a live check, use a disposable document. Let one proposal expire, approve another and verify the actual result. Check that mouse takeover blocks the next command and double Esc stops playback and input. Do not test destructive actions on real data.
+
+#### Debugging a spoken request
+
+Use `uv run freefall voice --control --show-transcript` to print recognized speech, the route and queued replies. Say “Computer, please open Safari” without a long pause. `You [control]` means Freefall recognized the command format. Check the HUD for approval. `[repeat]` asks for a complete command, `[coach]` gives guidance, and `[reset]` clears conversation memory.
+
+This is opt-in. Terminal scrollback, shell redirection and subsequent screenshots may expose the displayed text. “Forget conversation” does not clear scrollback. Freefall does not create a transcript file.
 
 #### Measuring the voice loop
 

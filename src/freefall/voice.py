@@ -73,6 +73,38 @@ class VoiceOptions:
     control: bool = False
     echo_cancel: bool = False
     metrics: bool = False
+    show_transcript: bool = False
+
+
+# Never infer permission from a near match. An incomplete wake phrase or a
+# bare imperative can request a retry, but only both words can propose a task.
+_COMMAND = re.compile(r"computer[\s,.:!?–—-]+please[\s,.:!?–—-]+(\w.*)", re.I)
+_PARTIAL = re.compile(
+    r"(?:(?:computers?|please)[\s,.:!?–—-]+)?"
+    r"(?:open|launch|scroll|press|type|click)\b|^computers?\b[\s,.:!?–—-]*(?:please\b|$)",
+    re.I,
+)
+
+
+def voice_route(text: str, control: bool) -> tuple[str, str]:
+    text = text.strip()
+    if text.lower().rstrip(".!?") == "forget conversation":
+        return "reset", ""
+    if control:
+        match = _COMMAND.fullmatch(text)
+        if match:
+            task = match.group(1).strip()
+            if re.fullmatch(r"(open|launch|scroll|press) .+[.!?]", task, re.I):
+                task = task[:-1]
+            return "control", task
+        if _PARTIAL.match(text):
+            return "repeat", ""
+    return "coach", text
+
+
+def display_text(text: str) -> str:
+    # Strip terminal control characters from untrusted model output.
+    return "".join(c if c.isprintable() else " " for c in text)
 
 
 class Metrics:
@@ -199,21 +231,23 @@ class VoiceLoop:
         goal = await loop.run_in_executor(self.worker, self.speech.transcribe, samples)
         if self.options.metrics:
             self.metrics.record("Whisper", time.monotonic() - start)
-        if not goal or generation != self.generation:
+        if generation != self.generation:
+            return
+        if not goal:
+            if self.options.show_transcript:
+                print("Whisper returned no text.", flush=True)
             return
 
-        command = None
-        if self.options.control:
-            command = re.fullmatch(r"computer[,.:!?]?\s+please[,.:!?]?\s+(.+)", goal, re.I)
-        reset = goal.lower().rstrip(".!?") == "forget conversation"
-        if reset:
+        route, task = voice_route(goal, self.options.control)
+        if self.options.show_transcript:
+            print(f"You [{route}] {display_text(goal)}", flush=True)
+        if route == "reset":
             self.conversation.clear()
             answer = "Conversation cleared."
-        elif command:
+        elif route == "repeat":
+            answer = "Please repeat the whole request in one breath, starting with Computer, please."
+        elif route == "control":
             await context  # settle any outstanding AX request before fresh action grounding
-            task = command.group(1).strip()
-            if re.fullmatch(r"(open|launch|scroll|press) .+\.", task, re.I):
-                task = task[:-1]
             answer = await self.command(task, generation)
         else:
             result = await self.agent.coach_prefetched(goal, await context, tuple(self.conversation))
@@ -226,7 +260,9 @@ class VoiceLoop:
         if self.options.echo_cancel:
             self.reference = PlaybackReference(pcm, time.monotonic())
         accepted = await self.client.call("voice.play", {"generation": generation, "pcm": pcm})
-        if accepted and not command and not reset and generation == self.generation:
+        if self.options.show_transcript and accepted:
+            print(f"Freefall {display_text(answer[:600])}", flush=True)
+        if accepted and route == "coach" and generation == self.generation:
             self.conversation.append((goal[:300], answer[:300]))
         if self.options.metrics and accepted:
             self.metrics.record("Endpoint to playback queued", time.monotonic() - start)
