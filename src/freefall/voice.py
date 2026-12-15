@@ -268,10 +268,13 @@ class VoiceLoop:
             on_confirm=approve_risk,
         )
         self.controlling = True
+        exec_start = time.monotonic()
         try:
             result = await runner.run_voice_command(goal)
         finally:
             self.controlling = False
+            if self.options.metrics:
+                self.metrics.record("Command exec", time.monotonic() - exec_start)
         if result.status == "completed":
             return result.summary
         return "Task cancelled." if result.status == "declined" else "Task stopped."
@@ -306,13 +309,20 @@ class VoiceLoop:
             await context  # settle any outstanding AX request before fresh action grounding
             answer = await self.command(task, generation)
         else:
-            result = await self.agent.coach_prefetched(goal, await context, tuple(self.conversation))
+            prefetched = await context
+            coach_start = time.monotonic()
+            result = await self.agent.coach_prefetched(goal, prefetched, tuple(self.conversation))
+            if self.options.metrics:
+                self.metrics.record("Coach VLM", time.monotonic() - coach_start)
             if result.status != "completed":
                 return
             answer = result.summary
         if not answer or generation != self.generation:
             return
+        tts_start = time.monotonic()
         pcm = await loop.run_in_executor(self.worker, self.speech.synthesize, answer)
+        if self.options.metrics:
+            self.metrics.record("Kokoro", time.monotonic() - tts_start)
         if self.options.echo_cancel:
             self.reference = PlaybackReference(pcm, time.monotonic())
         accepted = await self.client.call("voice.play", {"generation": generation, "pcm": pcm})
@@ -320,7 +330,7 @@ class VoiceLoop:
             print(f"Freefall {display_text(answer[:600])}", flush=True)
         if accepted and route == "coach" and generation == self.generation:
             self.conversation.append((goal[:300], answer[:300]))
-        if self.options.metrics and accepted:
+        if self.options.metrics and accepted and route != "control":
             self.metrics.record("Endpoint to playback queued", time.monotonic() - start)
 
     async def feed(self, frame, voiced, captured=None):
@@ -456,7 +466,10 @@ async def listen_with_recovery(agent, speech, worker, vad, rate, options=VoiceOp
                 rate = await open_audio(client, options)
                 break
             except FreefallRPCError as exc:
-                if exc.code != "AUDIO" or exc.message != "No compatible microphone.":
+                if exc.code != "AUDIO" or exc.message not in (
+                    "No compatible microphone.",
+                    "Audio engine failed to start.",
+                ):
                     raise
         print(f"Listening again at {rate:g} Hz. Please repeat your question.")
 

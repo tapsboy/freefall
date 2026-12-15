@@ -484,3 +484,39 @@ async def test_detailed_confirmation(session, result, capsys):
         session.client.open_app.assert_not_awaited()
         if isinstance(result, str):
             assert result in capsys.readouterr().out
+
+
+async def test_recovery_retries_engine_start_failure_but_raises_busy(session, monkeypatch):
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    failure = FreefallRPCError("AUDIO", "Audio device stopped.")
+    monkeypatch.setattr(VoiceLoop, "listen", AsyncMock(side_effect=[failure, None]))
+    session.client.call.side_effect = [True, FreefallRPCError("AUDIO", "Audio engine failed to start."), 48000]
+    await listen_with_recovery(session.agent, session.speech, session.worker, Mock(), 48000)
+
+    monkeypatch.setattr(VoiceLoop, "listen", AsyncMock(side_effect=failure))
+    session.client.call.side_effect = [True, FreefallRPCError("AUDIO", "Microphone unavailable or busy.")]
+    with pytest.raises(FreefallRPCError, match="Microphone unavailable or busy"):
+        await listen_with_recovery(session.agent, session.speech, session.worker, Mock(), 48000)
+
+
+async def test_metrics_separate_approval_wait_from_stage_timings(session):
+    session.options = VoiceOptions(control=True, metrics=True)
+    session.client.safety_status.return_value.state = "ready"
+    session.client.call.side_effect = [{"generation": 1, "playing": False}, True]
+    await utterance(session, "What app is open?")
+    for key in ("Whisper", "Coach VLM", "Kokoro", "Endpoint to playback queued"):
+        assert len(session.metrics.values[key]) == 1
+
+    session.client.call.side_effect = [{"generation": 2, "playing": False}, "approved", True]
+    await utterance(session, "Computer, please open Safari.")
+    assert len(session.metrics.values["Whisper"]) == 2
+    assert len(session.metrics.values["Kokoro"]) == 2
+    assert len(session.metrics.values["Command exec"]) == 1
+    assert len(session.metrics.values["Endpoint to playback queued"]) == 1
+
+
+def test_voice_prompt_grounds_frontmost_app_and_scrollback():
+    from freefall.brain.prompts import _VOICE_SYSTEM_PROMPT
+
+    assert "Frontmost App" in _VOICE_SYSTEM_PROMPT
+    assert "scrollback" in _VOICE_SYSTEM_PROMPT

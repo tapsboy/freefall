@@ -89,7 +89,7 @@ final class VoiceAudio {
             if echoCancel {
                 throw RPCError(code: "ECHO_UNAVAILABLE", message: "Audio route rejected voice processing.")
             }
-            throw error
+            throw RPCError(code: "AUDIO", message: "Audio engine failed to start.")
         }
     }
 

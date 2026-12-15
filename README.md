@@ -238,7 +238,7 @@ This is opt-in. Terminal scrollback, shell redirection and subsequent screenshot
 
 #### Measuring the voice loop
 
-`--metrics` prints rolling p50 and p95 timings for up to 100 samples per stage without printing transcripts. The interruption estimate runs from the first **Silero-positive frame** to the Swift acknowledgement while audio was queued. This omits any earlier undetected speech and physical output delay. To check the **under 200 ms audible target**, measure actual speech onset to audible cutoff separately. In-flight inference may finish after cancellation.
+`--metrics` prints rolling p50 and p95 timings for up to 100 samples per stage (`Whisper`, `Coach VLM`, `Command exec`, `Kokoro`) without printing transcripts, and excludes human approval wait from `Endpoint to playback queued`. The interruption estimate runs from the first **Silero-positive frame** to the Swift acknowledgement while audio was queued. This omits any earlier undetected speech and physical output delay. To check the **under 200 ms audible target**, measure actual speech onset to audible cutoff separately. In-flight inference may finish after cancellation.
 
 ```bash
 # Synthetic speech, no devices needed
