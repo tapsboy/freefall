@@ -326,6 +326,7 @@ async def test_generation_mismatch_cannot_seed_history(session):
 
 async def test_model_command_uses_fresh_observation_and_separate_guardrail(session):
     from freefall.brain import Action
+    from freefall.protocol import AXSnapshot
 
     session.options = VoiceOptions(control=True)
     session.client.safety_status.return_value.state = "ready"
@@ -334,7 +335,14 @@ async def test_model_command_uses_fresh_observation_and_separate_guardrail(sessi
     session.agent.brain = MockBrain([PlanTurn(
         explanation="Needs review", risk="confirm", actions=(Action(kind="key", key="return"),)
     )])
+    # Phase III-B: the risky step is bound to the observed target before its review.
+    session.client.ax_snapshot.return_value = AXSnapshot(
+        app_name="Notes", bundle_id="com.apple.Notes", pid=7, window_title="Draft",
+        window_frame=None, elements=(), truncated=False,
+    )
+    session.client.ax_target.return_value = {"pid": 7, "bundleId": "com.apple.Notes", "windowTitle": "Draft"}
     await utterance(session, "Computer, please finish this task.")
+    session.client.ax_target.assert_awaited_once_with()
     obs, = session.agent.brain.observations
     assert obs.mode == "run" and not obs.voice and not obs.conversation
     assert session.client.snapshot.await_count == 2
