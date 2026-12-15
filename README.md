@@ -14,15 +14,18 @@
 
 ## Intent & Philosophy
 
-Cloud computer-use agents have shown that real-time audio-visual desktop control is possible—but they require streaming your entire desktop and microphone to remote servers and locking into proprietary models.
+`freefall` is an **open-source showcase** for desktop assistance running entirely on Apple Silicon with open-weight models. It gives contributors a way to reproduce the demo, inspect the implementation, and measure where local models help or fall short.
 
-`freefall` is an **open-source showcase** exploring how close we can get **100% locally on Apple Silicon using open-weight models**:
+The long-term goal is feature parity with Skydive’s desktop workflows on macOS, followed by capabilities that Freefall can demonstrate beyond that baseline. We’ll track parity workflow by workflow as Skydive evolves, using reproducible tasks for voice, on-screen guidance, desktop actions, and interruption. Mac-native Accessibility, capture filtering, and input handling give us useful places to explore beyond parity while keeping inference local.
 
-* **Privacy by Default:** Your screen, accessibility tree, and microphone never leave your Mac. Native `ScreenCaptureKit` filtering also lets you exclude sensitive apps (e.g., password managers, Messages) from capture entirely.
-* **Collaborative UX, Not Just Blind Clicking:** Inspired by Skydive's on-screen annotations, `freefall` treats its transparent HUD as a first-class drawing canvas (`circle`, `arrow`, `highlight`, `label`). This unlocks a zero-risk **Coach Mode** (visual guidance without touching your cursor) alongside autonomous control.
-* **Human-First Safety:** You are always in charge. Moving your physical mouse or clicking immediately **yields** control back to you while the agent keeps watching; pressing `Esc` twice triggers an instant **hard stop**. High-consequence actions (*Delete*, *Send*, *Pay*, terminal `rm`/`sudo`) pause for confirmation.
-* **Model-Agnostic & Future-Proof:** Today's local open-weight models are a step behind frontier cloud models in speed—and that's okay. `freefall` isolates all macOS integration from a pluggable Python `Brain` interface so that as stronger local VLMs, native Omni models, and Apple MLX/Metal improvements arrive, upgrading is a one-flag swap.
-* **Approachable & Hackable:** Designed so developers don't need deep macOS app-development expertise to contribute. The native sidecar is a small, readable Swift Package (`swift build`, no Xcode project required) paired with a clean `uv`-managed Python orchestrator.
+### What distinguishes Freefall
+
+* **On-device screen and voice processing.** After the first model downloads, the bundled MLX vision and CPU speech paths process screenshots, Accessibility data, and microphone input on the Mac. App exclusions filter screenshot pixels. See the details on Accessibility context and terminal transcripts in the [voice preview](#try-voice-coaching-phase-3-preview).
+* **Voice coaching with native on-screen guidance.** Ask a question about the current app, hear an answer, and get a circle, arrow, or highlight anchored to a matching Accessibility control when available. Coach mode leaves the mouse and keyboard under your control. [Try voice coaching](#try-voice-coaching-phase-3-preview).
+* **Physical approval and takeover for desktop control.** Voice control is opt-in and requires a fresh physical approval. Mouse input yields control and double Esc stops the session. [See how approval works](#optional-desktop-control).
+* **A small, inspectable Mac architecture.** A Swift package owns capture, Accessibility, input, audio, and the HUD. Python runs the agent and models over a local socket and exposes a mock Brain for offline tests. [See the architecture](#proposed-architecture).
+
+Review these claims at each milestone and whenever a material change in Freefall or a comparable project affects them. Link each claim to a demo, implementation, or measurement. Use dated sources for direct comparisons.
 
 ---
 
@@ -282,19 +285,26 @@ Every phase is scoped to leave `freefall` as a working, demoable tool:
   * [x] CPU Silero + Whisper → coach → Kokoro with onset prefetch and interruptible playback.
   * [x] In-memory follow-ups, native and CPU echo handling, device recovery, timing metrics and synthetic benchmarks.
   * [x] Opt-in desktop commands with physical HUD confirmation and existing action guardrails.
-  * [ ] Verify live acoustic cutoff, speaker echo and physical command approvals across devices.
-* [ ] **Phase 4 — Open-Source Polish & Benchmarks**
-  * Permission setup & local code-signing guide, privacy app-exclusion presets, model benchmarks on Apple Silicon, and recorded demos.
+  * [ ] Verify the live voice loop with speakers and headphones. Measure speech onset to audible cutoff and exercise approval, expiry, mouse Yield, and double-Esc Stop. Include a case where the target changes inside the same app during review, and check whether the stale action is rejected before dispatch.
+* [ ] **Phase 4 — Reproducible Showcase & Benchmarks**
+  * [ ] Reproduce the Notes walkthrough from a fresh source checkout with the `fast` profile. Record setup, model downloads, permissions, and the hardware and audio route used. Run offline after setup. Lead the demo with a spoken coaching question, an on-screen annotation, and an interruption during the reply. In a short follow-on, physically approve one edit in a disposable note and verify the final text in Notes. Show the actual waits and outcomes.
+  * [ ] Publish a small task set for Notes, System Settings, and one Chromium-based app. Report pointing accuracy, verified task success, and p50/p95 time to visible feedback with sample count and cold/warm status. Record approval wait separately. Use the failures to choose whether to refresh screen context, improve Accessibility grounding, or evaluate OCR.
+  * [ ] Measure hardware use by model profile on the M5 Pro test machine. Record tested unified memory, model download size, peak memory during a task, and whether optional voice was enabled. Publish the tested configuration and label gaps in the [hardware requirements](#target-environment).
+  * [ ] Document local signing and permissions. Verify how privacy presets affect both screenshot pixels and Accessibility context before describing what each preset excludes.
+  * [ ] Refresh the [differentiators](#what-distinguishes-freefall) when the showcase and benchmarks are published. Recheck them at later milestones and after material changes in comparable projects.
 * [ ] **Phase 5 — Landing Page**
   * Open-source project landing page showcasing live demos, architecture, benchmarks, and quickstart.
+
+**Longer-term parity and exploration.** Track each workflow as demonstrated, partial, or open. Start with switching between voice and text within a task, steering while actions are underway, and multi-step work across Mac apps. Use first-hand results and dated references to identify genuine gaps in either direction. Prioritize experiments that demonstrate what local inference and native Mac integration make possible together.
 
 ---
 
 ## Target Environment
 
-* **Hardware:** Apple Silicon Mac (M-series with unified memory; developed and tested on M5 Pro, 48 GB unified memory).
-* **OS & Toolchain:** macOS (ScreenCaptureKit / Swift 6+), Python 3.12+ managed via `uv`.
-* **macOS Permissions:** Screen Recording, Accessibility, and (for Phase 3) Microphone.
+* **Hardware requirement.** An Apple Silicon Mac for the local MLX model path. Optional voice needs a microphone and an audio output device. The default speech weights take about 410 MiB of disk space in addition to the vision weights and dependencies. See [voice setup](#try-voice-coaching-phase-3-preview).
+* **Current hardware target.** M5 Pro and higher-end Apple Silicon Macs. The development and test baseline is an M5 Pro with 48 GB unified memory. Minimum unified memory and vision model storage by profile still need verification.
+* **OS and toolchain.** The Swift package declares macOS 14 as its deployment target and Swift tools 6.0. The end-to-end development environment is macOS 27 with Swift 6.4 and Python 3.12 managed by `uv`. The package deployment target alone does not establish compatibility for the full model and voice stack.
+* **macOS permissions.** Screen Recording and Accessibility for desktop observation and control, plus Microphone for optional voice.
 
 ---
 
