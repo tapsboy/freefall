@@ -1030,5 +1030,36 @@ def run(
         console.print("\n[dim]Run interrupted.[/dim]")
 
 
+@app.command()
+def voice(
+    models: Path = Path.home() / ".cache/freefall/voice",
+    request_mic: bool = typer.Option(False, "--request-mic"),
+    check_mic: bool = typer.Option(False, "--check-mic"),
+    exclude: list[str] | None = typer.Option(None, "--exclude"),
+    socket: SocketOpt = None,
+) -> None:
+    """Listen for coaching questions with local CPU speech models (no actions)."""
+    from freefall.agent import AgentConfig, FreefallAgent
+    from freefall.brain import MLXVLMBrain, resolve_model_id
+    from freefall.voice import run_voice
+
+    async def _inner():
+        async with FreefallClient(socket_path=socket, auto_start=True) as client:
+            if check_mic:
+                console.print("Microphone", await client.call("voice.permission"))
+                return
+            brain = MLXVLMBrain(resolve_model_id(), max_tokens=384)
+            try:
+                config = AgentConfig(excluded_bundle_ids=tuple(exclude or ()))
+                await run_voice(FreefallAgent(client, brain, config), models, request_mic)
+            finally:
+                await brain.close()
+
+    try:
+        _run(_inner())
+    except KeyboardInterrupt:
+        console.print("Voice stopped.")
+
+
 if __name__ == "__main__":
     app()

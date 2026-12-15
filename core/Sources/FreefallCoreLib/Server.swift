@@ -61,9 +61,16 @@ public final class UDSServer: @unchecked Sendable {
     }()
     private let decoder = JSONDecoder()
 
-    public init(socketPath: String, handler: @escaping RequestHandler) {
+    private let onDisconnect: @Sendable (Int) -> Void
+
+    func isConnected(_ id: Int) -> Bool {
+        lock.withLock { $0.clients[id] != nil }
+    }
+
+    public init(socketPath: String, onDisconnect: @escaping @Sendable (Int) -> Void = { _ in }, handler: @escaping RequestHandler) {
         self.socketPath = socketPath
         self.handler = handler
+        self.onDisconnect = onDisconnect
     }
 
     deinit {
@@ -315,6 +322,7 @@ public final class UDSServer: @unchecked Sendable {
             state.clients.removeValue(forKey: clientID)
         }
         if let client {
+            onDisconnect(clientID)
             closeClientConnection(client)
         }
     }

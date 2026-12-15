@@ -24,6 +24,7 @@ from freefall.fastpath import match_fast_path, split_leading_open_app
 from freefall.guardrails import GuardrailDecision, evaluate_action
 from freefall.protocol import AXElement, AXSnapshot, CapturedFrame, FreefallError, FreefallRPCError
 
+Context = tuple[CapturedFrame, AXSnapshot | None]
 ConfirmCallback = Callable[[Action, GuardrailDecision], Awaitable[bool]]
 YieldCallback = Callable[[str], Awaitable[bool]]
 StepCallback = Callable[[int, PlanTurn, tuple[str, ...]], Awaitable[None] | None]
@@ -127,23 +128,33 @@ class FreefallAgent:
         """Autonomous control mode: perceive -> plan/batch -> guardrail -> act -> verify."""
         return await self._execute_session(goal, mode="run")
 
-    async def _execute_session(self, goal: str, *, mode: BrainMode) -> AgentResult:
+    async def configure_capture(self) -> None:
+        await self.client.configure_capture(
+            max_dimension=self.config.max_dimension,
+            jpeg_quality=self.config.jpeg_quality,
+            excluded_bundle_ids=list(self.config.excluded_bundle_ids) or None,
+        )
+
+    async def coach_prefetched(self, goal: str, context: Context) -> AgentResult:
+        """Continue an armed voice session without rearming Yield or Stop."""
+        return await self._execute_session(goal, mode="coach", initial=context)
+
+    async def _execute_session(
+        self, goal: str, *, mode: BrainMode, initial: Context | None = None
+    ) -> AgentResult:
         self._safety_state = "ready"
         self._safety_reason = ""
         self._yield_event.clear()
         self._stop_event.clear()
 
-        await self.client.configure_capture(
-            max_dimension=self.config.max_dimension,
-            jpeg_quality=self.config.jpeg_quality,
-            excluded_bundle_ids=list(self.config.excluded_bundle_ids),
-        )
+        if initial is None:
+            await self.configure_capture()
 
         watcher = asyncio.create_task(self._watch_safety_events(), name="freefall-agent-safety")
         keep_coach_annotations = False
         try:
             if mode == "coach":
-                result = await self._run_coach_loop(goal)
+                result = await self._run_coach_loop(goal, initial)
                 keep_coach_annotations = (
                     not self.config.follow
                     and self.on_coach_wait is None
@@ -192,7 +203,7 @@ class FreefallAgent:
         except (FreefallError, OSError):
             pass
 
-    async def _capture_context(self) -> tuple[CapturedFrame, AXSnapshot | None]:
+    async def capture_context(self) -> tuple[CapturedFrame, AXSnapshot | None]:
         frame = await self.client.snapshot(include_image=True)
         try:
             ax_snapshot = await self.client.ax_snapshot(max_elements=150)
@@ -301,8 +312,11 @@ class FreefallAgent:
     # Coach Mode (Zero Clicks / Live Visual Guidance)
     # ------------------------------------------------------------------
 
-    async def _run_coach_loop(self, goal: str) -> AgentResult:
-        await self.client.resume()
+    async def _run_coach_loop(self, goal: str, initial: Context | None) -> AgentResult:
+        if initial is None:
+            await self.client.resume()
+        elif (await self.client.safety_status()).state == "stopped":
+            return AgentResult("stopped", "coach", 0, "Voice stopped.")
         await self.client.set_overlay_mode("coaching", message="freefall · Coach Mode · Esc×2 to clear")
         history: list[StepRecord] = []
         last_dhash: str | None = None
@@ -319,7 +333,7 @@ class FreefallAgent:
                 )
 
             await self._notify_status("Capturing screen...")
-            frame, ax_snapshot = await self._capture_context()
+            frame, ax_snapshot = initial if step == 1 and initial else await self.capture_context()
             last_dhash = frame.dhash
             obs = Observation(
                 goal=goal,
@@ -518,7 +532,7 @@ class FreefallAgent:
                     )
 
             await self._notify_status("Capturing screen...")
-            frame, ax_snapshot = await self._capture_context()
+            frame, ax_snapshot = await self.capture_context()
             if last_dhash is not None and dhash_hamming_distance(last_dhash, frame.dhash) <= 1:
                 stall_count += 1
             else:

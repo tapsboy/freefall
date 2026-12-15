@@ -318,6 +318,13 @@ struct UDSIntegrationTests {
         let allEvents = stopEvents + blockedEvents
         #expect(allEvents.contains(where: { $0.event == "safety.state_changed" }))
 
+        // Voice must never reopen a stopped session or accept stale audio.
+        for method in ["voice.open", "voice.play", "voice.read"] {
+            try sendRequest(RPCRequest(id: method, method: method))
+            let (response, _) = try readResponse(matching: method)
+            #expect(response.error?.code == RPCErrorCode.stopped)
+        }
+
         // 4. Unknown method returns structured UNKNOWN_METHOD error
         try sendRequest(RPCRequest(id: "4", method: "does.not.exist"))
         let (unknownResp, _) = try readResponse(matching: "4")

@@ -1,3 +1,4 @@
+import AVFoundation
 import AppKit
 import Foundation
 
@@ -11,6 +12,12 @@ public final class CoreController: @unchecked Sendable {
     public let accessibility: AccessibilityInspector
     public let input: InputController
     @MainActor public let overlay: OverlayController
+
+    @MainActor private let voice = VoiceSession()
+
+    @MainActor func isConnected(_ id: Int) -> Bool {
+        server?.isConnected(id) == true
+    }
 
     private var server: UDSServer?
     private let onShutdown: @Sendable () -> Void
@@ -32,7 +39,9 @@ public final class CoreController: @unchecked Sendable {
     /// Starts the UDS server and optionally arms the passive HID `CGEventTap`.
     @MainActor
     public func start(enableEventTap: Bool = true) throws {
-        let srv = UDSServer(socketPath: socketPath) { [weak self] request, ctx in
+        let srv = UDSServer(socketPath: socketPath, onDisconnect: { [weak self] id in
+            Task { @MainActor in self?.voice.close(owner: id) }
+        }) { [weak self] request, ctx in
             guard let self else {
                 return RPCResponse.failure(id: request.id, code: RPCErrorCode.internalError, message: "Server shutting down.")
             }
@@ -64,6 +73,7 @@ public final class CoreController: @unchecked Sendable {
     /// Synchronous teardown safe to call from `applicationWillTerminate` without blocking MainActor.
     @MainActor
     public func stopImmediate() {
+        voice.close()
         input.stopEventTap()
         overlay.clearAnnotations()
         overlay.setMode(.idle)
@@ -86,6 +96,7 @@ public final class CoreController: @unchecked Sendable {
                     self.overlay.setMode(.yielded, message: "freefall · Yielded to You (\(transition.reason))")
                 }
             case .stopped:
+                self.voice.close()
                 self.overlay.setMode(.stopped, message: "freefall · Stopped (\(transition.reason))")
                 // Auto-dismiss red flash after a short beat so the screen returns clean.
                 Task { @MainActor [weak self] in
@@ -119,6 +130,12 @@ public final class CoreController: @unchecked Sendable {
 
         do {
             switch request.method {
+            case "voice.request_permission":
+                let granted = await AVCaptureDevice.requestAccess(for: .audio)
+                return .success(id: request.id, result: .bool(granted))
+            case let method where method.hasPrefix("voice."):
+                let result = try await voice.handle(request, owner: context.clientID, core: self)
+                return .success(id: request.id, result: result)
             case "health":
                 let (mode, count) = await MainActor.run {
                     (overlay.currentMode().rawValue, overlay.activeAnnotationCount())

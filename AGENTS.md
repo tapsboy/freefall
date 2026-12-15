@@ -21,6 +21,7 @@ This file captures the architectural invariants, engineering trade-offs, and wor
   * `ScreenCaptureKit` (`SCStream`, `SCContentFilter`)
   * `ApplicationServices` / `AXUIElement` (accessibility tree & element-at-point)
   * `Quartz` / `CoreGraphics` (`CGEvent` injection, `CGEventTap` human takeover)
+  * `AVFoundation` (microphone authorization, capture and playback in `VoiceAudio.swift`)
   * `AppKit` (`NSWindow` transparent click-through HUD & annotation canvas)
 * **Do NOT use PyObjC in Python.** Python (`src/freefall/`) communicates with `freefall-core` exclusively over a local **Unix Domain Socket (UDS)** using newline-delimited JSON-RPC.
 
@@ -48,12 +49,17 @@ macOS uses three incompatible coordinate systems:
 * Prune the accessibility tree in Swift to interactive/meaningful nodes (roles, titles, bounds, enabled/focused state) before sending over IPC.
 
 ### F. MLX GPU Isolation & Swappable Brain
-* **Never run concurrent MLX GPU inference across threads in one Python process.** `MLXVLMBrain` serializes all `mlx-vlm` loading and generation through a single-worker `ThreadPoolExecutor(max_workers=1)`. When voice is added (Phase 3), run audio models (`Silero VAD`, `Whisper`, `Kokoro`) either in a separate process or on CPU/ONNX/CoreML so they cannot contend with or crash the VLM Metal stream.
+* **Never run concurrent MLX GPU inference across threads in one Python process.** `MLXVLMBrain` serializes all `mlx-vlm` loading and generation through a single-worker `ThreadPoolExecutor(max_workers=1)`. Run audio models (`Silero VAD`, `Whisper`, `Kokoro`) either in a separate process or on CPU/ONNX/CoreML so they cannot contend with or crash the VLM Metal stream.
 * Keep all model loading, prompting, `0–1000` coordinate normalization, and output parsing behind the `Brain` protocol in `src/freefall/brain/`. Interactive GUI turns force `enable_thinking: false` and cap generation at ~384 tokens for low latency.
 * Preset `MODEL_PROFILES` (`fast`: `Qwen3-VL-2B-Instruct-4bit`, `balanced`: `Qwen3-VL-4B-Instruct-4bit`, `smart`: `Qwen4-35B-A3B-4bit`, `gui`: `UI-TARS-1.5-7B-4bit`) are overrideable via `--model <hf-repo>`, and `MockBrain` enables 100% offline tests.
 * **Agent Loop Hygiene (`src/freefall/agent.py`, `src/freefall/fastpath.py`):** Trivial single-step commands (`open <app>`, `scroll`, `type`, `press`) hit a deterministic zero-VLM fast-path; VLM runs enforce consecutive duplicate-action suppression, an 8-turn sliding observation window, and `AXUIElement` bounds snapping in `coach` mode.
 
 * **Notes smoke test:** Follow the README from a TCC-granted terminal after restarting the daemon. Verify the editor contents independently of model completion. Keep focused elements within the prompt budget and limit `ax_before` trace metadata to focused and AX-targeted nodes without text values. Never commit screenshots or local traces.
+
+### Voice preview
+* Run `uv sync --extra voice` and follow the README for weights. Check `uv run freefall voice --check-mic` separately before listening. Never store audio or transcripts in traces.
+* The Swift UDS methods `voice.permission` and `voice.request_permission` separate status from prompting. `voice.open` returns the hardware rate and reserves one connection. `voice.read` drains mono Float32 little-endian PCM as base64. `voice.interrupt` stops playback and returns the next generation. `voice.play` accepts matching `generation` and base64 `pcm` at 24 kHz. `voice.close`, disconnect and hard Stop release both devices.
+* Python uses CPU Silero (streaming state tied to the pinned faster-whisper version) independently of the single CPU Whisper/Kokoro worker. Prefetch screen and AX around 224 ms and reuse the result only for that coach turn. Never rearm safety from speech. Keep the existing MLX executor separate. Test cancellation offline and measure acoustic barge-in separately from RPC timing.
 
 ### G. Guardrails
 * Destructive-action confirmation must not rely *solely* on `AXUIElement` labels (which miss icon-only buttons and web canvases). Combine:
@@ -78,7 +84,7 @@ Unless profiling demonstrates a concrete bottleneck, keep these simple:
 * **Target Dev Machine:** Apple Silicon (M5 Pro, 48 GB unified memory, macOS 27+, Swift 6.4+).
 * **Python:** Managed with `uv`, pinned to **Python 3.12** (`.python-version`) to ensure clean MLX/audio wheel compatibility (avoid bleeding-edge Python 3.15+):
   * Sync: `uv sync`
-  * Run CLI: `uv run freefall <command>` (`doctor`, `daemon`, `inspect`, `annotate`, `act`, `safety`, `coach`, `run`)
+  * Run CLI: `uv run freefall <command>` (`doctor`, `daemon`, `inspect`, `annotate`, `act`, `safety`, `coach`, `run`, `voice`)
   * Test: `uv run pytest -v`
   * **AsyncIO UDS Buffer Note:** Always pass a large `limit` (16 MiB in `src/freefall/client.py`) to `asyncio.open_unix_connection` so base64-encoded JPEG frames (~100–250 KB) never hit asyncio's 64 KiB default line limit.
 * **Swift:** Standard Swift Package Manager in `core/` (split into `FreefallCoreLib`, executable `freefall-core`, and `FreefallCoreTests`; zero external dependencies):

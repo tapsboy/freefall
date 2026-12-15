@@ -8,7 +8,7 @@
   <strong>A local-first, open-weights real-time desktop agent for macOS (Apple Silicon), inspired by OpenAI Skydive.</strong>
 </p>
 
-> **Project Status:** Phase 2 complete (`mlx-vlm` Brain, `coach` & `run` modes, 3-layer guardrails, and zero-VLM fast-path). Next up: Phase 3 (Isolated Full-Duplex Voice & Barge-In). Docs and diagrams evolve as each phase ships.
+> **Project Status:** Phase 2 complete (`mlx-vlm` Brain, `coach` & `run` modes, 3-layer guardrails, and zero-VLM fast-path). Phase 3 voice coaching is in preview. Docs and diagrams evolve as each phase ships.
 
 ---
 
@@ -31,7 +31,7 @@ Cloud computer-use agents have shown that real-time audio-visual desktop control
 `freefall` splits responsibilities cleanly across two processes communicating over a local **Unix Domain Socket (UDS)**:
 
 1. **`freefall-core` (Swift Sidecar):** Owns all macOS-native APIs (`ScreenCaptureKit`, `AXUIElement`, `CGEvent`, `CGEventTap`, and the transparent `NSWindow` HUD). Runs persistently so macOS permissions stay warm while you iterate rapidly on Python.
-2. **`freefall` (Python Orchestrator):** Owns the async perceive → plan → guardrail → act/annotate loop, swappable MLX model backends, and (in Phase 3) an isolated full-duplex voice worker.
+2. **`freefall` (Python Orchestrator):** Owns the async perceive → plan → guardrail → act/annotate loop, swappable MLX model backends, and CPU-only speech inference.
 
 ```mermaid
 flowchart TB
@@ -46,6 +46,7 @@ flowchart TB
         AX["Accessibility.swift<br/>Pruned AXUIElement tree<br/>Electron a11y + AXPress"]
         HUD["Overlay.swift<br/>Click-through NSWindow<br/>Edge glow + annotations"]
         Input["Input.swift<br/>Tagged CGEvent (0x46524545)<br/>CGEventTap: Yield / 2x Esc"]
+        Audio["VoiceAudio.swift<br/>Microphone + player"] <--> IPC
         IPC["Server.swift<br/>Unix Domain Socket (JSON-RPC)"]
 
         SC --> IPC
@@ -107,6 +108,7 @@ freefall/
 │   │   │   ├── AppLauncher.swift    # Native NSWorkspace + AX window raise/unminimize (app.open)
 │   │   │   ├── Input.swift          # Tagged CGEvent injector (0x46524545) + CGEventTap
 │   │   │   ├── Overlay.swift        # Transparent click-through NSWindow HUD & annotations
+│   │   │   ├── VoiceAudio.swift     # Connection-owned microphone and interruptible playback
 │   │   │   ├── Server.swift         # Dependency-free Unix Domain Socket JSON-RPC server
 │   │   │   └── CoreController.swift # RPC method router & safety transition coordinator
 │   │   └── freefall-core/
@@ -167,6 +169,40 @@ uv run pytest -v
 
 ---
 
+### Try voice coaching (Phase 3 preview)
+
+Use headphones. The microphone stays active during replies and speaker echo can interrupt them. This preview answers English questions and draws coach annotations. It cannot click, type, approve actions or resume a stopped session.
+
+Run the following once for the optional CPU dependencies and local speech weights (about 410 MiB). The fast vision profile also needs its usual first-run model download.
+
+```bash
+uv sync --extra voice
+models="$HOME/.cache/freefall/voice"
+mkdir -p "$models"
+uv run hf download Systran/faster-whisper-tiny.en --local-dir "$models/whisper"
+for file in kokoro-v1.0.onnx voices-v1.0.bin; do
+  curl -fL "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/$file" -o "$models/$file"
+done
+```
+
+To exercise the speech pipeline with a synthetic question and a mock Brain, run `FREEFALL_VOICE_MODELS="$HOME/.cache/freefall/voice" uv run --extra voice pytest -v tests/test_voice.py`. This uses no devices or live screen data.
+
+From a terminal with Screen Recording and Accessibility grants, rebuild and restart the daemon. Check the event tap in `doctor` and check Microphone separately. If its status is `undetermined`, add `--request-mic` to the listening command. For a denied grant, check System Settings → Privacy & Security → Microphone.
+
+```bash
+swift build --package-path core
+uv run freefall daemon stop
+uv run freefall doctor
+uv run freefall voice --check-mic
+uv run freefall voice
+```
+
+Ask “Where is the file menu?” and start another question mid-reply. Check that playback cuts off, the old reply stays cancelled and the new question gets a fresh answer. Move the mouse to verify Yield stays latched. Double Esc stops both devices. Ctrl+C exits. Use `freefall safety resume` explicitly before restarting after a hard stop.
+
+* Use `--models PATH` for a different speech directory. Repeat `--exclude BUNDLE_ID` to set screenshot exclusions. Screenshot exclusions do not redact AX data. Audio and transcripts stay in memory. No voice traces are written.
+* Swift pulls in microphone samples and plays replies. Python resamples to 16 kHz and runs Silero on 32 ms windows. It starts screenshot and AX capture around window seven (224 ms of audio), ends a turn after 448 ms of silence or 20 seconds, then runs Whisper → fast coach → Kokoro. A long question can outlast the screen state captured near onset.
+* The printed latency measures VAD decision to Swift interrupt acknowledgement. To check the **under 200 ms target**, measure speech onset to audible cutoff independently across repeated interruptions. Input buffering, VAD and device output add latency. In-flight model work may finish after cancellation and delay the next reply.
+
 ### Verify typing in Apple Notes
 
 From a terminal with Screen Recording and Accessibility access, select a disposable note and run:
@@ -193,7 +229,8 @@ Every phase is scoped to leave `freefall` as a working, demoable tool:
   * **Coach Mode** (`freefall coach "..."`): live AX-snapped on-screen annotations with zero mouse/keyboard control (plus `--follow` step-by-step tracking).
   * **Autonomous Mode** (`freefall run "..."`): full perceive → ground → guardrail → act → verify loop with live Yield/Stop handling.
 * [ ] **Phase 3 — Full-Duplex Voice & Barge-In (`freefall voice`)**
-  * Isolated voice worker (keeping audio off the MLX GPU stream) with sub-200ms barge-in, plus evaluation of native omni models (e.g., `Qwen3-Omni-30B-A3B`) vs. decoupled `VAD + Whisper + Kokoro`.
+  * [x] CPU Silero + Whisper → coach → Kokoro with onset prefetch and interruptible playback.
+  * [ ] Measure audible barge-in latency against the 200 ms target and evaluate echo handling.
 * [ ] **Phase 4 — Open-Source Polish & Benchmarks**
   * Permission setup & local code-signing guide, privacy app-exclusion presets, model benchmarks on Apple Silicon, and recorded demos.
 * [ ] **Phase 5 — Landing Page**
