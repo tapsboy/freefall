@@ -14,8 +14,11 @@ window, focus or element inside the same app before approving.
 from __future__ import annotations
 
 import itertools
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 from freefall.agent import AgentConfig, FreefallAgent
 from freefall.brain import Action, MockBrain, PlanTurn
@@ -28,6 +31,7 @@ from freefall.protocol import (
     FreefallRPCError,
 )
 from freefall.targets import plan_mismatch, target_query
+from freefall.voice import VoiceLoop
 
 NOTES_PID = 4242
 TERMINAL_PID = 77
@@ -214,6 +218,23 @@ class FakeDesktop:
         token = f"t{next(_tokens)}"
         self.bindings[token] = (dict(query), native)
         return {**desc, "token": token}
+
+    # --- voice task approval: the physical approval, then any change the user makes right after
+    on_voice_confirm: Any = None
+    voice_prompts: list[str] = field(default_factory=list)
+
+    async def safety_status(self) -> Any:
+        return SimpleNamespace(state=self.safety)
+
+    async def call(self, method: str, params: dict[str, Any], timeout: float | None = None) -> Any:
+        assert method == "voice.confirm"
+        self.voice_prompts.append(params["text"])
+        if self.on_voice_confirm:
+            self.on_voice_confirm()
+        return "approved"
+
+    async def open_app(self, name: str) -> None:
+        self._guard("open_app", name, None)
 
     async def app_activate(self, pid: int) -> dict[str, Any]:
         self.activated.append(pid)
@@ -631,3 +652,57 @@ def test_plan_mismatch_requires_a_planning_snapshot() -> None:
     assert plan_mismatch(observed, CLICK_DELETE, None) is not None
     assert plan_mismatch({**observed, "pid": TERMINAL_PID}, CLICK_DELETE, snap) == "The frontmost app changed since planning."
     assert plan_mismatch({**observed, "windowTitle": "Tax records"}, CLICK_DELETE, snap) is not None
+
+
+# ----------------------------------------------------------------------------------
+# Voice task approval carries its binding to the fast-path action (Codex follow-up 1)
+# ----------------------------------------------------------------------------------
+
+
+async def _voice(desktop: FakeDesktop, goal: str, change=None) -> str:
+    desktop.on_voice_confirm = change
+    agent = _agent(desktop, [], enable_fast_path=True)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        return await VoiceLoop(agent, Mock(), worker).command(goal, 0)
+
+
+async def test_voice_typing_refused_when_reused_editor_shows_another_document() -> None:
+    """Codex's probe: plain typing is not risky, so only the task approval reviews it."""
+    desktop = _desktop()
+
+    def swap_note() -> None:
+        desktop.window.document, desktop.window.value = "file:///taxes", "a different note"
+
+    reply = await _voice(desktop, "type hello", swap_note)
+    assert desktop.voice_prompts == ["Run task: type hello"]
+    assert desktop.dispatched == [] and reply == "Task cancelled."
+
+
+async def test_voice_typing_refused_after_window_switch_between_approval_and_dispatch() -> None:
+    desktop = _desktop()
+    reply = await _voice(desktop, "type hello", _switch_to(desktop, "B"))
+    assert desktop.dispatched == [] and reply == "Task cancelled."
+
+
+async def test_voice_typing_dispatches_once_on_the_approved_target() -> None:
+    desktop = _desktop()
+    await _voice(desktop, "type hello")
+    assert desktop.voice_prompts == ["Run task: type hello"]  # no second review for plain typing
+    assert desktop.dispatched == [("type", ("A", (BODY.id, "hello")))]
+    assert desktop.expects[0]["query"] == {"keyboard": True}
+
+
+async def test_voice_typing_without_focus_is_refused_before_asking() -> None:
+    desktop = _desktop()
+    desktop.window.focused_id = None
+    reply = await _voice(desktop, "type hello")
+    assert desktop.voice_prompts == [] and desktop.dispatched == []
+    assert "could not be verified" in reply
+
+
+async def test_voice_app_launch_is_not_bound() -> None:
+    """Opening an app is an intentional target change: nothing to bind, and it still works."""
+    desktop = _desktop()
+    desktop.window.focused_id = None
+    await _voice(desktop, "open Notes", _switch_to(desktop, "B"))
+    assert desktop.target_calls == 0 and desktop.dispatched == [("open_app", ("B", "Notes"))]

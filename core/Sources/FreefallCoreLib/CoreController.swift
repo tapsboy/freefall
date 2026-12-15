@@ -137,8 +137,12 @@ public final class CoreController: @unchecked Sendable {
     ///
     /// `start` / `end` are the actual pointer injection points; the element under each must be
     /// the bound element (and drop target).
-    private func verifyExpectedTarget(_ params: [String: JSONValue], start: CGPoint? = nil, end: CGPoint? = nil) throws {
-        guard let raw = params["expect"] else { return }
+    /// Returns the bound identity and query when `expect` was sent, `nil` for unreviewed input.
+    @discardableResult
+    private func verifyExpectedTarget(
+        _ params: [String: JSONValue], start: CGPoint? = nil, end: CGPoint? = nil
+    ) throws -> (identity: NativeIdentity, query: TargetQuery)? {
+        guard let raw = params["expect"] else { return nil }
         guard input.safetyState == .ready else {
             let code = input.safetyState == .yielded ? RPCErrorCode.yielded : RPCErrorCode.stopped
             throw RPCError(code: code, message: "Cannot act while safety state is \(input.safetyState.rawValue).")
@@ -164,6 +168,7 @@ public final class CoreController: @unchecked Sendable {
             ) {
             throw RPCError(code: RPCErrorCode.targetChanged, message: reason)
         }
+        return (bound, expectation.query)
     }
 
     // MARK: - JSON-RPC Dispatch
@@ -318,7 +323,7 @@ public final class CoreController: @unchecked Sendable {
                 return .success(id: request.id, result: try JSONValue.fromEncodable(observed.withToken(token)))
 
             case "ax.press":
-                try verifyExpectedTarget(params)
+                let verified = try verifyExpectedTarget(params)
                 guard input.safetyState == .ready else {
                     let code = input.safetyState == .yielded ? RPCErrorCode.yielded : RPCErrorCode.stopped
                     throw RPCError(code: code, message: "Cannot press AX element while safety state is \(input.safetyState.rawValue).")
@@ -326,7 +331,13 @@ public final class CoreController: @unchecked Sendable {
                 guard let elemId = params.int("id") else {
                     throw RPCError(code: RPCErrorCode.invalidParams, message: "ax.press requires integer id.")
                 }
-                try accessibility.pressElement(id: elemId)
+                if let verified {
+                    // Reviewed: press the verified native element, not a fresh cache entry.
+                    let ref = try TargetGuard.pressReference(query: verified.query, id: elemId, bound: verified.identity)
+                    try accessibility.press(ref, id: elemId)
+                } else {
+                    try accessibility.pressElement(id: elemId)
+                }
                 return .success(id: request.id, result: .object(["pressed": .int(elemId)]))
 
             // MARK: App Launching

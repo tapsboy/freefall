@@ -230,6 +230,30 @@ public enum TargetGuard {
         return nil
     }
 
+    /// An approved `ax.press` acts on the bound native element, never on a second lookup in the
+    /// shared id cache, which another `ax.snapshot` may have replaced after verification.
+    public static func pressReference(query: TargetQuery, id: Int, bound: NativeIdentity) throws -> NativeRef {
+        guard query.id == id else {
+            throw RPCError(code: RPCErrorCode.targetChanged, message: "The pressed element is not the approved element.")
+        }
+        guard let element = bound.element else {
+            throw RPCError(code: RPCErrorCode.targetUnverified, message: "The approved element could not be identified.")
+        }
+        return element
+    }
+
+    /// Initial task approval (`voice.confirm`): besides the pid, window and control references,
+    /// the document, the focused value and the selection must stay the same during review, so a
+    /// reused editor cannot carry an approval to another document.
+    public static func reviewMismatch(start: NativeIdentity?, now: NativeIdentity?) -> String? {
+        guard start?.document == now?.document,
+              start?.focusedValueDigest == now?.focusedValueDigest,
+              start?.selection == now?.selection else {
+            return "The document or selection changed during review. Approval cancelled."
+        }
+        return nil
+    }
+
     /// The element actually under each injection point must be the bound one. Catches an AXPress
     /// fallback click landing on whatever replaced the cached element, and both drag endpoints.
     public static func injectionMismatch(bound: NativeIdentity, start: NativeRef??, end: NativeRef?? = nil) -> String? {

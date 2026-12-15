@@ -321,7 +321,18 @@ public final class AccessibilityInspector: @unchecked Sendable {
                 message: "Element id \(id) not found in latest ax.snapshot cache."
             )
         }
-        let element = ref.element
+        try perform(press: ref.element, id: id)
+    }
+
+    /// Performs `AXPress` on a verified native reference (Phase III-B reviewed presses).
+    public func press(_ ref: NativeRef, id: Int) throws {
+        guard Self.hasAccessibilityPermission(), CFGetTypeID(ref.object) == AXUIElementGetTypeID() else {
+            throw RPCError(code: RPCErrorCode.targetUnverified, message: "The approved element could not be pressed.")
+        }
+        try perform(press: ref.object as! AXUIElement, id: id)
+    }
+
+    private func perform(press element: AXUIElement, id: Int) throws {
         AXUIElementSetMessagingTimeout(element, Self.messagingTimeoutSeconds)
         let err = AXUIElementPerformAction(element, kAXPressAction as CFString)
         guard err == .success else {

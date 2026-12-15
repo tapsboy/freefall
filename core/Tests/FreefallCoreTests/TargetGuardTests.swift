@@ -157,4 +157,40 @@ struct TargetGuardTests {
         bindings.removeAll()
         #expect(bindings.identity(token: fresh, query: click) == nil)
     }
+
+    @Test("A reviewed AX press uses the bound element even after the id cache is replaced")
+    func reviewedPressUsesBoundElement() throws {
+        let approved = ref("delete-button")
+        let bound = NativeIdentity(window: ref("w"), element: approved)
+        // Simulates another ax.snapshot renumbering the cache between verification and press:
+        // the cache now maps id 4 to a different element, but the press never consults it.
+        var cache: [Int: NativeRef] = [4: ref("approved-elsewhere")]
+        cache[4] = ref("impostor")
+        let pressed = try TargetGuard.pressReference(query: TargetQuery(id: 4), id: 4, bound: bound)
+        #expect(pressed == approved && pressed != cache[4])
+
+        #expect(throws: RPCError.self) {  // dispatched id differs from the approved query
+            _ = try TargetGuard.pressReference(query: TargetQuery(id: 4), id: 5, bound: bound)
+        }
+        #expect(throws: RPCError.self) {  // no native element was bound
+            _ = try TargetGuard.pressReference(query: TargetQuery(id: 4), id: 4, bound: NativeIdentity(window: ref("w")))
+        }
+    }
+
+    @Test("Initial approval is cancelled when a reused editor shows another document")
+    func initialReviewChecksDocument() {
+        let start = NativeIdentity(window: ref("w"), document: "file:///a", focused: ref("editor"),
+                                   focusedValueDigest: 1, selection: [ref("row1")])
+        #expect(TargetGuard.reviewMismatch(start: start, now: start) == nil)
+        var swapped = start
+        swapped.focusedValueDigest = 2
+        #expect(TargetGuard.reviewMismatch(start: start, now: swapped) != nil)
+        swapped = start
+        swapped.document = "file:///b"
+        #expect(TargetGuard.reviewMismatch(start: start, now: swapped) != nil)
+        swapped = start
+        swapped.selection = [ref("row2")]
+        #expect(TargetGuard.reviewMismatch(start: start, now: swapped) != nil)
+        #expect(TargetGuard.reviewMismatch(start: start, now: nil) != nil)  // lost the target
+    }
 }

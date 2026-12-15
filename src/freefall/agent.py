@@ -23,7 +23,7 @@ from freefall.client import FreefallClient
 from freefall.fastpath import match_fast_path, split_leading_open_app
 from freefall.guardrails import GuardrailDecision, evaluate_action
 from freefall.protocol import AXElement, AXSnapshot, CapturedFrame, FreefallError, FreefallRPCError
-from freefall.targets import capture_expectation
+from freefall.targets import capture_expectation, target_query
 
 Context = tuple[CapturedFrame, AXSnapshot | None]
 ConfirmCallback = Callable[[Action, GuardrailDecision], Awaitable[bool]]
@@ -74,6 +74,15 @@ class AgentResult:
     steps: int
     summary: str
     history: tuple[StepRecord, ...] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovedTarget:
+    """Target bound before a voice task approval, for its first target-dependent fast-path action."""
+
+    action: Action | None = None
+    expect: dict[str, Any] | None = None
+    refusal: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +142,7 @@ class FreefallAgent:
         self.on_step = on_step
         self.on_coach_wait = on_coach_wait
         self.on_status = on_status
+        self._approved_target: ApprovedTarget | None = None
 
         self._safety_state: str = "ready"
         self._safety_reason: str = ""
@@ -160,11 +170,40 @@ class FreefallAgent:
         """Continue an armed voice session without rearming Yield or Stop."""
         return await self._execute_session(goal, mode="coach", initial=context, conversation=conversation)
 
-    async def run_voice_command(self, goal: str) -> AgentResult:
-        """Use fresh observations after approval. Never resume a yielded voice session."""
+    async def bind_voice_command(self, goal: str) -> ApprovedTarget:
+        """Bind the target a fast-path voice command will act on, before its task approval.
+
+        The spoken task is approved once. Without this, a plain `type hello` is not risky, gets no
+        second review, and would land on whatever is focused after approval. Commands planned by
+        the VLM observe afresh after approval instead, and opening an app is an intentional target
+        change, so neither is bound here.
+        """
+        fp = match_fast_path(goal) if self.config.enable_fast_path else None
+        action = next((a for a in fp.actions if target_query(a) is not None), None) if fp else None
+        if action is None:
+            return ApprovedTarget()
+        try:
+            ax_snapshot = await self.client.ax_snapshot(max_elements=40)
+        except FreefallError:
+            ax_snapshot = None
+        check = await capture_expectation(self.client, action, ax_snapshot)
+        return ApprovedTarget(action=action, expect=check.expect, refusal=check.refusal)
+
+    async def run_voice_command(self, goal: str, approved: ApprovedTarget | None = None) -> AgentResult:
+        """Use fresh observations after approval. Never resume a yielded voice session.
+
+        `approved` (from `bind_voice_command`) is verified on the fast-path action it was bound for.
+        """
         if self.config.auto_approve or self.on_yield is not None:
             raise FreefallError("Voice commands cannot bypass confirmation or resume takeover.")
-        return await self._execute_session(goal, mode="run", rearm=False)
+        if approved is not None and approved.refusal:
+            return AgentResult(status="declined", mode="run", steps=0,
+                               summary=f"Nothing was done: {approved.refusal}")
+        self._approved_target = approved
+        try:
+            return await self._execute_session(goal, mode="run", rearm=False)
+        finally:
+            self._approved_target = None
 
     async def _execute_session(
         self, goal: str, *, mode: BrainMode, initial: Context | None = None,
@@ -816,7 +855,12 @@ class FreefallAgent:
                 if review.outcome != "proceed":
                     # No planner to fall back on: any refusal ends the fast path.
                     return AgentResult(status="declined", mode="run", steps=0, summary=review.summary(action))
-                labels.append(await self._dispatch_reviewed(action, review.expect, ax_snapshot))
+                expect = review.expect
+                approved, self._approved_target = self._approved_target, None
+                if expect is None and approved is not None and approved.action == action:
+                    # Carry the task approval's binding to the action it was taken for.
+                    expect = approved.expect
+                labels.append(await self._dispatch_reviewed(action, expect, ax_snapshot))
             except FreefallRPCError as exc:
                 if exc.is_stopped or exc.is_yielded:
                     return AgentResult(status="stopped", mode="run", steps=0, summary=exc.message)

@@ -82,6 +82,7 @@ extension VoiceSession {
         // focused-control switch inside the same app cancels the approval instead of carrying
         // it over to whatever is in front afterwards.
         let focusAtStart = core.accessibility.focusIdentity()
+        let reviewed = try? core.accessibility.observeTarget(TargetQuery()).1
         var tick = 0
 
         var prompt = ""
@@ -102,6 +103,11 @@ extension VoiceSession {
             if tick % 6 == 0 || approval.phase == .approved,
                core.accessibility.focusIdentity() != focusAtStart {
                 return "The window, document or focused control changed during review. Approval cancelled."
+            }
+            if tick % 6 == 0 || approval.phase == .approved,
+               let reason = TargetGuard.reviewMismatch(
+                   start: reviewed, now: try? core.accessibility.observeTarget(TargetQuery()).1) {
+                return reason
             }
             if approval.phase == .approved { return "approved" }
             let updated = "\(approval.phase.rawValue) · Move mouse to cancel\n\(text)"
