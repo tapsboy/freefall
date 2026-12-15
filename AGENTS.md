@@ -73,6 +73,15 @@ macOS uses three incompatible coordinate systems:
   1. Target `AXUIElement` title/role inspection (*Delete*, *Send*, *Pay*, *Purchase*, *Remove*).
   2. Model-emitted `risk` / `requires_confirmation` flag.
   3. Command pattern checks (`rm`, `sudo`, `git push --force`, etc.) when typing into terminal apps.
+* **Stale-approval protection (Phase III-B).** An approval covers the target that was on screen when it was requested, not whatever is in front later. The VLM loop and the fast path share one review and dispatch path (`_review`, `_dispatch_reviewed`):
+  * Before asking, call `ax.target` with `bind: true` for every place the input will land: the point, the cached id, both drag endpoints, the pointer for coordinate-free scrolling, and the focused control for keyboard input. Compare the result with the planning snapshot. A change since planning drops the batch and re-plans without asking. An unreadable or ambiguous target ends the task.
+  * Binding requires positive evidence: a focused window, a focused control for keyboard input, and every requested element. Two missing values never compare equal.
+  * Swift keeps a native identity under a short-lived token: live AX references (`CFEqual`), the window's `AXDocument`, a digest of the focused value and the selection. It never crosses IPC. Identical-looking windows, a document swapped into a reused editor and a changed selection all differ. Bindings expire after 60 s and are cleared on Yield or Stop.
+  * `voice.confirm` cancels when the focused window or control identity, the window's document, the focused value or the selection changes during review (checked about every 200 ms and on release).
+  * A voice task is approved once, so before that approval `bind_voice_command` binds the first target-dependent fast-path action (for example plain `type hello`) and dispatch verifies it. If that action also needs its own risky-step approval, `ax.target` binds it with `sameAs` (the task token) and refuses unless it is still the same native target, so the two approvals cover one target. VLM-planned commands observe afresh after approval, and opening an app is not bound.
+  * Send the observation as `expect`. Immediately before injecting (for clicks, after the reticle), `freefall-core` re-observes, compares the description and the native identity, and hit-tests each actual injection point against the bound element. It returns `TARGET_CHANGED` or `TARGET_UNVERIFIED` without acting. Yield and Stop keep precedence. A reviewed `ax.press` must name the bound id and presses the verified native element, never a second cache lookup.
+  * Never call `ax.snapshot` to revalidate: it renumbers the shared element cache that `ax.press` ids refer to. `ax.target` reads the cache without replacing it.
+  * Only `freefall run` (terminal confirmation) may reactivate the approved app with `app.activate` before the same verification. Voice approval never reactivates apps.
 
 ---
 

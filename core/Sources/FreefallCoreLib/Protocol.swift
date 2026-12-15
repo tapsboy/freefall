@@ -175,4 +175,8 @@ public enum RPCErrorCode {
     public static let axFailed = "AX_FAILED"
     public static let inputFailed = "INPUT_FAILED"
     public static let internalError = "INTERNAL_ERROR"
+    /// The approved target changed before dispatch (Phase III-B). Nothing was injected.
+    public static let targetChanged = "TARGET_CHANGED"
+    /// The approved target could not be re-observed, so the action was refused.
+    public static let targetUnverified = "TARGET_UNVERIFIED"
 }

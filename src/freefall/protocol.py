@@ -39,6 +39,11 @@ class FreefallRPCError(FreefallError):
     def is_permission_denied(self) -> bool:
         return self.code == "PERMISSION_DENIED"
 
+    @property
+    def is_target_error(self) -> bool:
+        """The approved target changed or could not be re-observed (Phase III-B)."""
+        return self.code in ("TARGET_CHANGED", "TARGET_UNVERIFIED")
+
 
 @dataclass(frozen=True, slots=True)
 class DisplayGeometry:

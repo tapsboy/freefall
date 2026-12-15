@@ -233,10 +233,18 @@ async def test_voice_risky_action_requires_separate_approval(session):
     session.options = VoiceOptions(control=True)
     session.client.safety_status.return_value.state = "ready"
     session.client.ax_snapshot.return_value = SimpleNamespace(
-        app_name="iTerm2", bundle_id="com.googlecode.iterm2", elements=()
+        app_name="iTerm2", bundle_id="com.googlecode.iterm2", elements=(), pid=9, window_title="zsh"
     )
+    # Phase III-B: the fast-path step is bound to the focused shell before its review.
+    session.client.ax_target.return_value = {
+        "pid": 9, "windowTitle": "zsh", "focused": {"role": "AXTextArea"}, "token": "t1"
+    }
     session.client.call.side_effect = [1, True, False, True]
     await utterance(session, "Computer, please type sudo example")
+    # Bound for the task approval, then for the risky-step approval only as the same target.
+    assert [c.kwargs for c in session.client.ax_target.await_args_list] == [
+        {"keyboard": True, "bind": True}, {"keyboard": True, "bind": True, "sameAs": "t1"}
+    ]
     confirmations = [c.args[1]["text"] for c in session.client.call.await_args_list
                      if c.args[0] == "voice.confirm"]
     assert len(confirmations) == 2 and "privilege escalation" in confirmations[1]
@@ -326,6 +334,7 @@ async def test_generation_mismatch_cannot_seed_history(session):
 
 async def test_model_command_uses_fresh_observation_and_separate_guardrail(session):
     from freefall.brain import Action
+    from freefall.protocol import AXSnapshot
 
     session.options = VoiceOptions(control=True)
     session.client.safety_status.return_value.state = "ready"
@@ -334,7 +343,16 @@ async def test_model_command_uses_fresh_observation_and_separate_guardrail(sessi
     session.agent.brain = MockBrain([PlanTurn(
         explanation="Needs review", risk="confirm", actions=(Action(kind="key", key="return"),)
     )])
+    # Phase III-B: the risky step is bound to the observed target before its review.
+    session.client.ax_snapshot.return_value = AXSnapshot(
+        app_name="Notes", bundle_id="com.apple.Notes", pid=7, window_title="Draft",
+        window_frame=None, elements=(), truncated=False,
+    )
+    session.client.ax_target.return_value = {
+        "pid": 7, "bundleId": "com.apple.Notes", "windowTitle": "Draft", "focused": {"role": "AXTextArea"}, "token": "t1"
+    }
     await utterance(session, "Computer, please finish this task.")
+    session.client.ax_target.assert_awaited_once_with(keyboard=True, bind=True)
     obs, = session.agent.brain.observations
     assert obs.mode == "run" and not obs.voice and not obs.conversation
     assert session.client.snapshot.await_count == 2

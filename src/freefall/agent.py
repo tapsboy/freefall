@@ -23,6 +23,7 @@ from freefall.client import FreefallClient
 from freefall.fastpath import match_fast_path, split_leading_open_app
 from freefall.guardrails import GuardrailDecision, evaluate_action
 from freefall.protocol import AXElement, AXSnapshot, CapturedFrame, FreefallError, FreefallRPCError
+from freefall.targets import capture_expectation, target_query
 
 Context = tuple[CapturedFrame, AXSnapshot | None]
 ConfirmCallback = Callable[[Action, GuardrailDecision], Awaitable[bool]]
@@ -58,6 +59,10 @@ class AgentConfig:
     enable_fast_path: bool = True
     excluded_bundle_ids: tuple[str, ...] = ()
     trace_dir: Path | None = None
+    # A terminal confirmation leaves the terminal frontmost. When set, reactivate the approved
+    # app before dispatch; freefall-core still verifies window, focus and element. Voice
+    # approval cancels on any app switch instead, so it leaves this off.
+    restore_target_after_confirm: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +74,29 @@ class AgentResult:
     steps: int
     summary: str
     history: tuple[StepRecord, ...] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovedTarget:
+    """Target bound before a voice task approval, for its first target-dependent fast-path action."""
+
+    action: Action | None = None
+    expect: dict[str, Any] | None = None
+    refusal: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Review:
+    """Outcome of the Phase III-B review of one action."""
+
+    outcome: Literal["proceed", "replan", "refused", "declined"]
+    expect: dict[str, Any] | None = None
+    reason: str = ""
+
+    def summary(self, action: Action) -> str:
+        if self.outcome == "declined":
+            return f"Declined confirmation for {action.summary()}."
+        return f"Did not ask to {action.summary()}: {self.reason}"
 
 
 def _find_ax_element(ax_snapshot: AXSnapshot | None, element_id: int | None) -> AXElement | None:
@@ -114,6 +142,7 @@ class FreefallAgent:
         self.on_step = on_step
         self.on_coach_wait = on_coach_wait
         self.on_status = on_status
+        self._approved_target: ApprovedTarget | None = None
 
         self._safety_state: str = "ready"
         self._safety_reason: str = ""
@@ -141,11 +170,40 @@ class FreefallAgent:
         """Continue an armed voice session without rearming Yield or Stop."""
         return await self._execute_session(goal, mode="coach", initial=context, conversation=conversation)
 
-    async def run_voice_command(self, goal: str) -> AgentResult:
-        """Use fresh observations after approval. Never resume a yielded voice session."""
+    async def bind_voice_command(self, goal: str) -> ApprovedTarget:
+        """Bind the target a fast-path voice command will act on, before its task approval.
+
+        The spoken task is approved once. Without this, a plain `type hello` is not risky, gets no
+        second review, and would land on whatever is focused after approval. Commands planned by
+        the VLM observe afresh after approval instead, and opening an app is an intentional target
+        change, so neither is bound here.
+        """
+        fp = match_fast_path(goal) if self.config.enable_fast_path else None
+        action = next((a for a in fp.actions if target_query(a) is not None), None) if fp else None
+        if action is None:
+            return ApprovedTarget()
+        try:
+            ax_snapshot = await self.client.ax_snapshot(max_elements=40)
+        except FreefallError:
+            ax_snapshot = None
+        check = await capture_expectation(self.client, action, ax_snapshot)
+        return ApprovedTarget(action=action, expect=check.expect, refusal=check.refusal)
+
+    async def run_voice_command(self, goal: str, approved: ApprovedTarget | None = None) -> AgentResult:
+        """Use fresh observations after approval. Never resume a yielded voice session.
+
+        `approved` (from `bind_voice_command`) is verified on the fast-path action it was bound for.
+        """
         if self.config.auto_approve or self.on_yield is not None:
             raise FreefallError("Voice commands cannot bypass confirmation or resume takeover.")
-        return await self._execute_session(goal, mode="run", rearm=False)
+        if approved is not None and approved.refusal:
+            return AgentResult(status="declined", mode="run", steps=0,
+                               summary=f"Nothing was done: {approved.refusal}")
+        self._approved_target = approved
+        try:
+            return await self._execute_session(goal, mode="run", rearm=False)
+        finally:
+            self._approved_target = None
 
     async def _execute_session(
         self, goal: str, *, mode: BrainMode, initial: Context | None = None,
@@ -633,51 +691,42 @@ class FreefallAgent:
                     ax_snapshot=ax_snapshot,
                     client=self.client,
                 )
-                if decision.requires_confirmation and not self.config.auto_approve:
-                    approved = await self._confirm_action(action, decision)
-                    if not approved:
-                        self._write_trace(step, obs, turn, tuple(executed))
+                try:
+                    review = await self._review(action, decision, ax_snapshot)
+                except FreefallRPCError as exc:
+                    if exc.is_stopped:
                         return AgentResult(
-                            status="declined",
+                            status="stopped",
                             mode="run",
                             steps=len(history),
-                            summary=f"Declined confirmation for {action.summary()}.",
+                            summary="Stopped by user.",
                             history=tuple(history),
                         )
+                    if not exc.is_yielded:
+                        raise
+                    self._safety_state = "yielded"
+                    self._yield_event.set()
+                    batch_outcome = "yielded"
+                    break
+                if review.outcome == "replan":
+                    # Nothing has been approved: drop the rest of this batch and plan again.
+                    executed.append(f"stale-plan:{action.summary()}")
+                    batch_outcome = "target_changed"
+                    break
+                if review.outcome != "proceed":
+                    executed.append(f"{review.outcome}:{action.summary()}")
+                    self._write_trace(step, obs, turn, tuple(executed))
+                    return AgentResult(
+                        status="declined",
+                        mode="run",
+                        steps=len(history),
+                        summary=review.summary(action),
+                        history=tuple(history),
+                    )
 
                 try:
-                    elem = _find_ax_element(ax_snapshot, action.element_id) if action.kind == "ax_press" else None
-                    if (
-                        action.kind == "ax_press"
-                        and elem is not None
-                        and elem.frame.width > 0
-                        and elem.frame.height > 0
-                        and "AXPress" not in elem.actions
-                    ):
-                        await self._dispatch_action(
-                            Action(kind="click", x=elem.frame.center_x, y=elem.frame.center_y)
-                        )
-                        last_action_key = act_key
-                        label = (elem.display_label or "").replace("\n", " ").strip()
-                        executed.append(f'click(#{elem.id} "{label[:40]}")' if label else f"click(#{elem.id})")
-                    else:
-                        try:
-                            await self._dispatch_action(action)
-                            last_action_key = act_key
-                            executed.append(_describe_action(action, ax_snapshot))
-                        except FreefallRPCError as exc:
-                            if (
-                                exc.code == "AX_FAILED"
-                                and action.kind == "ax_press"
-                                and elem is not None
-                                and elem.frame.width > 0
-                                and elem.frame.height > 0
-                            ):
-                                await self.client.click(elem.frame.center_x, elem.frame.center_y)
-                                last_action_key = act_key
-                                executed.append(f"click-fallback(#{elem.id})")
-                            else:
-                                raise
+                    executed.append(await self._dispatch_reviewed(action, review.expect, ax_snapshot))
+                    last_action_key = act_key
 
                     if (
                         idx + 1 < len(turn.actions)
@@ -697,6 +746,16 @@ class FreefallAgent:
                             mode="run",
                             steps=len(history),
                             summary="Stopped by user.",
+                            history=tuple(history),
+                        )
+                    if exc.is_target_error:
+                        executed.append(f"refused-stale-target:{action.summary()}")
+                        self._write_trace(step, obs, turn, tuple(executed))
+                        return AgentResult(
+                            status="declined",
+                            mode="run",
+                            steps=len(history),
+                            summary=f"Nothing was done because the approved target changed: {exc.message}",
                             history=tuple(history),
                         )
                     executed.append(f"error:{action.summary()}({exc.code})")
@@ -791,21 +850,25 @@ class FreefallAgent:
         labels: list[str] = []
         for action in fp.actions:
             decision = await evaluate_action(action, turn_risk="low", ax_snapshot=ax_snapshot, client=self.client)
-            if decision.requires_confirmation and not self.config.auto_approve:
-                approved = await self._confirm_action(action, decision)
-                if not approved:
+            try:
+                # Carry the task approval's binding to the action it was taken for.
+                approved, self._approved_target = self._approved_target, None
+                carried = approved.expect if approved is not None and approved.action == action else None
+                review = await self._review(action, decision, ax_snapshot, approved=carried)
+                if review.outcome != "proceed":
+                    # No planner to fall back on: any refusal ends the fast path.
+                    return AgentResult(status="declined", mode="run", steps=0, summary=review.summary(action))
+                labels.append(await self._dispatch_reviewed(action, review.expect, ax_snapshot))
+            except FreefallRPCError as exc:
+                if exc.is_stopped or exc.is_yielded:
+                    return AgentResult(status="stopped", mode="run", steps=0, summary=exc.message)
+                if exc.is_target_error:
                     return AgentResult(
                         status="declined",
                         mode="run",
                         steps=0,
-                        summary=f"Declined confirmation for {action.summary()}.",
+                        summary=f"Nothing was done because the approved target changed: {exc.message}",
                     )
-            try:
-                await self._dispatch_action(action)
-                labels.append(action.summary())
-            except FreefallRPCError as exc:
-                if exc.is_stopped or exc.is_yielded:
-                    return AgentResult(status="stopped", mode="run", steps=0, summary=exc.message)
                 raise
 
         turn = PlanTurn(explanation=fp.explanation, actions=fp.actions, done=True, summary=fp.explanation)
@@ -839,6 +902,73 @@ class FreefallAgent:
         await self.client.set_overlay_mode("active")
         return True
 
+    async def _review(
+        self, action: Action, decision: GuardrailDecision, ax_snapshot: AXSnapshot | None,
+        approved: dict[str, Any] | None = None,
+    ) -> _Review:
+        """Phase III-B review shared by the VLM loop and the fast path.
+
+        Bind the target on screen now, then ask. Unconfirmed and auto-approved actions proceed
+        with `approved` (a binding from an earlier approval of this action) or unbound. A second
+        approval binds only if the target is still the one `approved` covers. Yield and Stop
+        errors propagate to the caller.
+        """
+        if not decision.requires_confirmation or self.config.auto_approve:
+            return _Review("proceed", expect=approved)
+        same_as = approved["target"]["token"] if approved else None
+        check = await capture_expectation(self.client, action, ax_snapshot, same_as=same_as)
+        if check.refusal:
+            return _Review("replan" if check.replan else "refused", reason=check.refusal)
+        if not await self._confirm_action(action, decision):
+            return _Review("declined")
+        return _Review("proceed", expect=check.expect)
+
+    async def _dispatch_reviewed(
+        self, action: Action, expect: dict[str, Any] | None, ax_snapshot: AXSnapshot | None
+    ) -> str:
+        """Dispatch one action, with the AXPress click fallbacks, and return its trace label.
+
+        Every path sends the same `expect`; freefall-core then checks the element actually under
+        the fallback click against the approved element, not just the cached id.
+        """
+        if expect is not None and self.config.restore_target_after_confirm:
+            await self._restore_target_app(expect)
+        elem = _find_ax_element(ax_snapshot, action.element_id) if action.kind == "ax_press" else None
+        clickable = elem is not None and elem.frame.width > 0 and elem.frame.height > 0
+        if action.kind == "ax_press" and clickable and "AXPress" not in elem.actions:
+            await self._dispatch_action(Action(kind="click", x=elem.frame.center_x, y=elem.frame.center_y), expect=expect)
+            label = (elem.display_label or "").replace("\n", " ").strip()
+            return f'click(#{elem.id} "{label[:40]}")' if label else f"click(#{elem.id})"
+        try:
+            await self._dispatch_action(action, expect=expect)
+            return _describe_action(action, ax_snapshot)
+        except FreefallRPCError as exc:
+            if exc.code == "AX_FAILED" and action.kind == "ax_press" and clickable:
+                await self.client.click(elem.frame.center_x, elem.frame.center_y, **_expect_kwargs(expect))
+                return f"click-fallback(#{elem.id})"
+            raise
+
+    async def _restore_target_app(self, expect: dict[str, Any]) -> None:
+        """Reactivate the approved app after a terminal confirmation took focus.
+
+        This only changes which app is in front. freefall-core still refuses the action unless
+        the window, document, focused control and element match what was reviewed.
+        """
+        pid = expect.get("target", {}).get("pid")
+        if not isinstance(pid, int) or not hasattr(self.client, "app_activate"):
+            return
+        try:
+            current = await self.client.ax_target()
+        except FreefallRPCError as exc:
+            if exc.is_yielded or exc.is_stopped:
+                raise
+            return
+        except (FreefallError, OSError):
+            return
+        if current.get("pid") != pid:
+            await self.client.app_activate(pid)
+            await asyncio.sleep(0.3)
+
     async def _confirm_action(self, action: Action, decision: GuardrailDecision) -> bool:
         if self.on_confirm is None:
             return False
@@ -867,7 +997,8 @@ class FreefallAgent:
             raise FreefallRPCError("INPUT_FAILED", msg)
         await asyncio.sleep(0.6)
 
-    async def _dispatch_action(self, action: Action) -> None:
+    async def _dispatch_action(self, action: Action, *, expect: dict[str, Any] | None = None) -> None:
+        kw = _expect_kwargs(expect)
         if action.kind == "open_app":
             if not action.app:
                 raise FreefallRPCError("INVALID_PARAMS", "open_app requires app name.")
@@ -876,15 +1007,17 @@ class FreefallAgent:
         if action.kind == "click":
             if action.x is None or action.y is None:
                 raise FreefallRPCError("INVALID_PARAMS", "click requires x and y coordinates.")
-            await self.client.click(action.x, action.y, modifiers=list(action.modifiers) or None)
+            await self.client.click(action.x, action.y, modifiers=list(action.modifiers) or None, **kw)
         elif action.kind == "double_click":
             if action.x is None or action.y is None:
                 raise FreefallRPCError("INVALID_PARAMS", "double_click requires x and y coordinates.")
-            await self.client.click(action.x, action.y, clicks=2, modifiers=list(action.modifiers) or None)
+            await self.client.click(action.x, action.y, clicks=2, modifiers=list(action.modifiers) or None, **kw)
         elif action.kind == "right_click":
             if action.x is None or action.y is None:
                 raise FreefallRPCError("INVALID_PARAMS", "right_click requires x and y coordinates.")
-            await self.client.click(action.x, action.y, button="right", modifiers=list(action.modifiers) or None)
+            await self.client.click(
+                action.x, action.y, button="right", modifiers=list(action.modifiers) or None, **kw
+            )
         elif action.kind == "move":
             if action.x is None or action.y is None:
                 raise FreefallRPCError("INVALID_PARAMS", "move requires x and y coordinates.")
@@ -898,6 +1031,7 @@ class FreefallAgent:
                 float(action.to_x),
                 float(action.to_y),
                 duration_ms=action.duration_ms,
+                **kw,
             )
         elif action.kind == "scroll":
             await self.client.scroll(
@@ -905,18 +1039,24 @@ class FreefallAgent:
                 delta_y=action.delta_y,
                 x=action.x,
                 y=action.y,
+                **kw,
             )
         elif action.kind == "type":
             if action.text is None:
                 raise FreefallRPCError("INVALID_PARAMS", "type requires text.")
-            await self.client.type_text(action.text)
+            await self.client.type_text(action.text, **kw)
         elif action.kind == "key":
             if not action.key:
                 raise FreefallRPCError("INVALID_PARAMS", "key requires key name.")
-            await self.client.press_key(action.key, modifiers=list(action.modifiers) or None)
+            await self.client.press_key(action.key, modifiers=list(action.modifiers) or None, **kw)
         elif action.kind == "ax_press":
             if action.element_id is None:
                 raise FreefallRPCError("INVALID_PARAMS", "ax_press requires element_id.")
-            await self.client.ax_press(action.element_id)
+            await self.client.ax_press(action.element_id, **kw)
         elif action.kind == "wait":
             await asyncio.sleep(action.wait_ms / 1000.0)
+
+
+def _expect_kwargs(expect: dict[str, Any] | None) -> dict[str, Any]:
+    """Only confirmed actions carry an expectation; others keep the original client call."""
+    return {"expect": expect} if expect is not None else {}
