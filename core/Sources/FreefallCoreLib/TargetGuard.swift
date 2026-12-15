@@ -230,6 +230,12 @@ public enum TargetGuard {
         return nil
     }
 
+    /// Continuity across two approvals of one action: the new binding must be the same native
+    /// target (window, document, focus, value, selection, element) as the earlier one.
+    public static func continuityMismatch(original: NativeIdentity, now: NativeIdentity, query: TargetQuery) -> String? {
+        nativeMismatch(bound: original, now: now, query: query).map { "Changed since the task was approved: \($0)" }
+    }
+
     /// An approved `ax.press` acts on the bound native element, never on a second lookup in the
     /// shared id cache, which another `ax.snapshot` may have replaced after verification.
     public static func pressReference(query: TargetQuery, id: Int, bound: NativeIdentity) throws -> NativeRef {

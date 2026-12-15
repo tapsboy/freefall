@@ -206,7 +206,7 @@ class FakeDesktop:
     async def ax_element_at(self, x: float, y: float) -> AXElement | None:
         return self._hit(x, y)
 
-    async def ax_target(self, *, bind: bool = False, **query: Any) -> dict[str, Any]:
+    async def ax_target(self, *, bind: bool = False, sameAs: str | None = None, **query: Any) -> dict[str, Any]:
         self.target_calls += 1
         if self.target_error is not None:
             raise self.target_error
@@ -215,6 +215,12 @@ class FakeDesktop:
             return desc
         if self._refusal(query, native):
             raise FreefallRPCError("TARGET_UNVERIFIED", self._refusal(query, native) or "")
+        if sameAs is not None:  # second approval of one action: must still be the first target
+            earlier = self.bindings.get(sameAs)
+            if earlier is None or earlier[0] != query:
+                raise FreefallRPCError("TARGET_UNVERIFIED", "earlier binding missing")
+            if earlier[1] != native:
+                raise FreefallRPCError("TARGET_CHANGED", "Changed since the task was approved.")
         token = f"t{next(_tokens)}"
         self.bindings[token] = (dict(query), native)
         return {**desc, "token": token}
@@ -706,3 +712,54 @@ async def test_voice_app_launch_is_not_bound() -> None:
     desktop.window.focused_id = None
     await _voice(desktop, "open Notes", _switch_to(desktop, "B"))
     assert desktop.target_calls == 0 and desktop.dispatched == [("open_app", ("B", "Notes"))]
+
+
+# ----------------------------------------------------------------------------------
+# Two approvals (voice task, then risky step) must cover one native target (Codex follow-up 2)
+# ----------------------------------------------------------------------------------
+
+
+def _between_prompts(desktop: FakeDesktop, change) -> None:
+    """Runs `change` after the task approval returns and before the step binding is captured."""
+    original = desktop.configure_capture
+
+    async def configure_then_change(**kw: Any) -> dict[str, Any]:
+        change()
+        return await original(**kw)
+
+    desktop.configure_capture = configure_then_change  # type: ignore[method-assign]
+
+
+async def test_voice_risky_step_refused_after_window_switch_between_prompts() -> None:
+    desktop = _finder()
+    _between_prompts(desktop, _switch_to(desktop, "B"))
+    reply = await _voice(desktop, "press cmd+delete")
+    assert desktop.dispatched == [] and reply == "Task cancelled."
+    assert desktop.voice_prompts == ["Run task: press cmd+delete"]  # the step prompt never appears
+
+
+async def test_voice_risky_step_refused_after_selection_change_between_prompts() -> None:
+    desktop = _finder()
+
+    def select_other() -> None:
+        desktop.window.selection = (12,)
+
+    _between_prompts(desktop, select_other)
+    reply = await _voice(desktop, "press cmd+delete")
+    assert desktop.dispatched == [] and reply == "Task cancelled."
+    assert len(desktop.voice_prompts) == 1
+
+
+async def test_voice_risky_step_refused_after_switch_during_step_prompt() -> None:
+    desktop = _finder()
+    changes = iter([lambda: None, _switch_to(desktop, "B")])  # task prompt, then step prompt
+    reply = await _voice(desktop, "press cmd+delete", lambda: next(changes)())
+    assert desktop.dispatched == [] and reply == "Task cancelled."
+    assert len(desktop.voice_prompts) == 2
+
+
+async def test_voice_risky_step_on_unchanged_target_asks_twice_and_dispatches_once() -> None:
+    desktop = _finder()
+    await _voice(desktop, "press cmd+delete")
+    assert len(desktop.voice_prompts) == 2
+    assert desktop.dispatched == [("key", ("A", ("delete", ("cmd",))))]

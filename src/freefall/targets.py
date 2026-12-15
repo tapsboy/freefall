@@ -85,15 +85,22 @@ class TargetCheck:
     replan: bool = False
 
 
-async def capture_expectation(client: Any, action: Action, ax_snapshot: AXSnapshot | None) -> TargetCheck:
-    """Observe the target an action will hit. Yield and Stop errors propagate unchanged."""
+async def capture_expectation(
+    client: Any, action: Action, ax_snapshot: AXSnapshot | None, *, same_as: str | None = None
+) -> TargetCheck:
+    """Observe the target an action will hit. Yield and Stop errors propagate unchanged.
+
+    With `same_as` (an earlier binding token for this action), freefall-core binds only if the
+    target is still that earlier native target.
+    """
     query = target_query(action)
     if query is None:
         return TargetCheck()
     if not hasattr(client, "ax_target"):
         return TargetCheck(refusal="This freefall-core cannot verify targets. Rebuild and restart the daemon.")
     try:
-        observed = await client.ax_target(**query, bind=True)
+        continuity = {"sameAs": same_as} if same_as else {}
+        observed = await client.ax_target(**query, bind=True, **continuity)
     except FreefallRPCError as exc:
         if exc.is_yielded or exc.is_stopped:
             raise

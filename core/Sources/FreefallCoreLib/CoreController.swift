@@ -319,6 +319,16 @@ public final class CoreController: @unchecked Sendable {
                 if let refusal = TargetGuard.bindingRefusal(query: query, identity: identity) {
                     throw RPCError(code: RPCErrorCode.targetUnverified, message: refusal)
                 }
+                if let earlier = params.string("sameAs") {
+                    // A second approval for the same action (voice task, then risky step) must
+                    // cover the target the first one reviewed, not whatever is in front now.
+                    guard let original = targetBindings.identity(token: earlier, query: query) else {
+                        throw RPCError(code: RPCErrorCode.targetUnverified, message: "The earlier approval is no longer bound.")
+                    }
+                    if let reason = TargetGuard.continuityMismatch(original: original, now: identity, query: query) {
+                        throw RPCError(code: RPCErrorCode.targetChanged, message: reason)
+                    }
+                }
                 let token = targetBindings.bind(query: query, identity: identity)
                 return .success(id: request.id, result: try JSONValue.fromEncodable(observed.withToken(token)))
 

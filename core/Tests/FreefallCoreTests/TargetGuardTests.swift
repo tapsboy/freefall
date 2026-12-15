@@ -193,4 +193,17 @@ struct TargetGuardTests {
         #expect(TargetGuard.reviewMismatch(start: start, now: swapped) != nil)
         #expect(TargetGuard.reviewMismatch(start: start, now: nil) != nil)  // lost the target
     }
+
+    @Test("A second approval of one action binds only the target the first approval covered")
+    func continuityAcrossApprovals() {
+        let query = TargetQuery(keyboard: true)
+        let original = NativeIdentity(window: ref("A"), focused: ref("list"), selection: [ref("row1")])
+        #expect(TargetGuard.continuityMismatch(original: original, now: original, query: query) == nil)
+        var other = original
+        other.window = ref("B")  // window switch between prompts
+        #expect(TargetGuard.continuityMismatch(original: original, now: other, query: query) != nil)
+        other = original
+        other.selection = [ref("row2")]  // same window, different selected file
+        #expect(TargetGuard.continuityMismatch(original: original, now: other, query: query) != nil)
+    }
 }

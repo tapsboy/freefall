@@ -851,16 +851,14 @@ class FreefallAgent:
         for action in fp.actions:
             decision = await evaluate_action(action, turn_risk="low", ax_snapshot=ax_snapshot, client=self.client)
             try:
-                review = await self._review(action, decision, ax_snapshot)
+                # Carry the task approval's binding to the action it was taken for.
+                approved, self._approved_target = self._approved_target, None
+                carried = approved.expect if approved is not None and approved.action == action else None
+                review = await self._review(action, decision, ax_snapshot, approved=carried)
                 if review.outcome != "proceed":
                     # No planner to fall back on: any refusal ends the fast path.
                     return AgentResult(status="declined", mode="run", steps=0, summary=review.summary(action))
-                expect = review.expect
-                approved, self._approved_target = self._approved_target, None
-                if expect is None and approved is not None and approved.action == action:
-                    # Carry the task approval's binding to the action it was taken for.
-                    expect = approved.expect
-                labels.append(await self._dispatch_reviewed(action, expect, ax_snapshot))
+                labels.append(await self._dispatch_reviewed(action, review.expect, ax_snapshot))
             except FreefallRPCError as exc:
                 if exc.is_stopped or exc.is_yielded:
                     return AgentResult(status="stopped", mode="run", steps=0, summary=exc.message)
@@ -904,15 +902,21 @@ class FreefallAgent:
         await self.client.set_overlay_mode("active")
         return True
 
-    async def _review(self, action: Action, decision: GuardrailDecision, ax_snapshot: AXSnapshot | None) -> _Review:
+    async def _review(
+        self, action: Action, decision: GuardrailDecision, ax_snapshot: AXSnapshot | None,
+        approved: dict[str, Any] | None = None,
+    ) -> _Review:
         """Phase III-B review shared by the VLM loop and the fast path.
 
         Bind the target on screen now, then ask. Unconfirmed and auto-approved actions proceed
-        unbound. Yield and Stop errors propagate to the caller.
+        with `approved` (a binding from an earlier approval of this action) or unbound. A second
+        approval binds only if the target is still the one `approved` covers. Yield and Stop
+        errors propagate to the caller.
         """
         if not decision.requires_confirmation or self.config.auto_approve:
-            return _Review("proceed")
-        check = await capture_expectation(self.client, action, ax_snapshot)
+            return _Review("proceed", expect=approved)
+        same_as = approved["target"]["token"] if approved else None
+        check = await capture_expectation(self.client, action, ax_snapshot, same_as=same_as)
         if check.refusal:
             return _Review("replan" if check.replan else "refused", reason=check.refusal)
         if not await self._confirm_action(action, decision):
