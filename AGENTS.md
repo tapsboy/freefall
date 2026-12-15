@@ -36,6 +36,7 @@ macOS uses three incompatible coordinate systems:
 ### C. HUD Self-Exclusion & Privacy Filtering
 * `SCContentFilter` in `Capture.swift` MUST always exclude `freefall-core`'s own `SCRunningApplication` / windows. Otherwise HUD glow and annotations will pollute vision frames and constantly trip `dHash` change detection.
 * `Capture.swift` should also support an optional user-configured list of excluded bundle IDs (e.g., password managers, messaging apps) for privacy.
+  * Today this filters pixels only. Extending it to Accessibility context follows [docs/design/ax-privacy-exclusions.md](docs/design/ax-privacy-exclusions.md) (proposal). Any implementation must refuse input that targets an excluded app in Swift before redacting AX, so an exclusion never makes the agent act on a target it cannot see.
 
 ### D. Tagged Synthetic Input & Two-State Human Takeover
 * Every synthetic `CGEvent` emitted by `freefall-core` MUST set `kCGEventSourceUserData` to the constant `0x46524545` (`"FREE"`).
