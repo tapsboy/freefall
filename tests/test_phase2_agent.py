@@ -213,6 +213,8 @@ def test_prompts_have_no_fake_examples_and_add_parse_error_hint() -> None:
     assert "Click here" not in _COACH_SYSTEM_PROMPT
     assert '"element_id": 4' not in _COACH_SYSTEM_PROMPT
     assert '"element_id": 4' not in _RUN_SYSTEM_PROMPT
+    assert "TYPE TEXT:" in _RUN_SYSTEM_PROMPT
+    assert "DO NOT REPEAT:" in _RUN_SYSTEM_PROMPT
 
     obs = Observation(
         goal="open Notes",
@@ -829,3 +831,52 @@ async def test_coach_follow_captures_baseline_after_notify_step() -> None:
     assert res.steps == 2
     # Must have waited through baseline + 2 unchanged polls before triggering Step 2 on the 4th probe
     assert client.poll_count == 4
+
+
+async def test_ax_press_history_includes_element_label() -> None:
+    class _AXStubClient:
+        def __init__(self) -> None:
+            self.pressed: list[int] = []
+
+        async def configure_capture(self, **kwargs: Any) -> dict[str, Any]:
+            return {}
+
+        async def resume(self) -> dict[str, Any]:
+            return {"state": "ready", "eventTapActive": False}
+
+        async def set_overlay_mode(self, mode: str, *, message: str | None = None) -> None:
+            pass
+
+        async def clear_annotations(self) -> None:
+            pass
+
+        async def snapshot(self, *, include_image: bool = True) -> CapturedFrame:
+            return _sample_frame(dhash="1111111111111111")
+
+        async def ax_snapshot(self, **kwargs: Any) -> AXSnapshot:
+            return _sample_ax()
+
+        async def ax_press(self, element_id: int) -> None:
+            self.pressed.append(element_id)
+
+        async def events(self):
+            if False:
+                yield None
+
+    client = _AXStubClient()
+    brain = MockBrain(
+        [
+            PlanTurn(explanation="Click Save.", actions=(Action(kind="ax_press", element_id=1),), done=False),
+            PlanTurn(explanation="All done.", actions=(), done=True),
+        ]
+    )
+    agent = FreefallAgent(
+        client,  # type: ignore[arg-type]
+        brain,
+        AgentConfig(max_steps=4, settle_delay_s=0.0, enable_fast_path=False),
+    )
+    res = await agent.run("save the document")
+    assert res.status == "completed"
+    assert client.pressed == [1]
+    assert len(brain.observations) == 2
+    assert brain.observations[1].history[0].actions == ('ax_press(#1 "Save")',)

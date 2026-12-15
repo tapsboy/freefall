@@ -70,6 +70,18 @@ class AgentResult:
     history: tuple[StepRecord, ...] = field(default_factory=tuple)
 
 
+def _describe_action(action: Action, ax_snapshot: AXSnapshot | None) -> str:
+    """Formats an executed action for step history, enriching `ax_press` with its element label."""
+    if action.kind == "ax_press" and action.element_id is not None and ax_snapshot is not None:
+        for el in ax_snapshot.elements:
+            if el.id == action.element_id:
+                label = (el.display_label or "").replace("\n", " ").strip()
+                if label:
+                    return f'ax_press(#{action.element_id} "{label[:40]}")'
+                break
+    return action.summary()
+
+
 class FreefallAgent:
     """Orchestrates `freefall-core`, a swappable `Brain`, and destructive-action guardrails."""
 
@@ -581,7 +593,7 @@ class FreefallAgent:
                 try:
                     await self._dispatch_action(action)
                     last_action_key = act_key
-                    executed.append(action.summary())
+                    executed.append(_describe_action(action, ax_snapshot))
                 except FreefallRPCError as exc:
                     if exc.is_yielded:
                         self._safety_state = "yielded"

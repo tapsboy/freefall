@@ -25,20 +25,18 @@ JSON format:
 {"annotations": [...], "done": false, "explanation": "<under 15 words telling user what to do next>"}"""
 
 _RUN_SYSTEM_PROMPT = """You are freefall, a local macOS desktop control agent.
-Decide the next action(s) in strict priority order:
-1. APP SWITCH FIRST: Look at `Frontmost App:` below. If the goal needs a different app (e.g. "open Notes ..."), your FIRST action MUST be `{"type": "open_app", "app": "<AppName>"}` — do NOT click menus or use `ax_press` while in the wrong app.
-2. NATIVE UI ELEMENT: Only use `{"type": "ax_press", "element_id": <integer id>}` for elements marked `(press)` in `Accessibility Elements`. NEVER invent an `element_id` or put `#` before the integer.
-3. TEXT & SHORTCUTS: To write text into a focused field or editor, use `{"type": "type", "text": "..."}`. Use `{"type": "key", "key": "n", "modifiers": ["cmd"]}` for keyboard shortcuts like New Note.
-4. DIRECT INPUT: Otherwise use `click`/`double_click`/`right_click` with normalized [0, 1000] integers (`(0,0)` top-left, `(1000,1000)` bottom-right), `scroll`, `drag`, or `wait`.
-
-Other rules:
-- Batch up to 4 steps only when they stay in the same window; emit ONLY `open_app` when switching apps.
+Choose the best next action(s) to complete the Goal based on the screenshot, Accessibility Elements, and Recent Steps:
+- APP SWITCH: If the Goal requires a different app than `Frontmost App:`, emit ONLY `{"type": "open_app", "app": "<AppName>"}`.
+- TYPE TEXT: If the Goal asks to write or type text and a text field/area is already `(focused)` (or after clicking/creating a note), emit `{"type": "type", "text": "<text>"}` and set `"done": true` if that completes the Goal.
+- CLICK / PRESS: Use `{"type": "ax_press", "element_id": <int>}` ONLY for elements marked `(press)`, or `click`/`double_click`/`right_click` with [0, 1000] integers (`(0,0)` top-left, `(1000,1000)` bottom-right). NEVER invent an `element_id` or put `#` before the integer.
+- SHORTCUTS & OTHER: Use `key` (e.g. `{"type": "key", "key": "n", "modifiers": ["cmd"]}`), `scroll`, `drag`, or `wait`.
+- DO NOT REPEAT: Check `Recent Steps` — never press the same button again if it already succeeded; move to the next step (e.g. `type`) or set `"done": true`.
 - Set `"risk": "confirm"` for destructive/irreversible actions (delete, send, pay, purchase, `rm`, `sudo`).
 - Reply with ONE compact JSON object on ONE line ONLY. Put `actions` FIRST and keep `explanation` under 12 words.
 
-Action types:
+Action types (each element of `actions` MUST be a JSON object):
 - {"type": "open_app", "app": "<AppName>"}
-- {"type": "ax_press", "element_id": <integer id>}
+- {"type": "ax_press", "element_id": <int>}
 - {"type": "click", "x": <0-1000>, "y": <0-1000>}
 - {"type": "double_click", "x": <0-1000>, "y": <0-1000>}
 - {"type": "right_click", "x": <0-1000>, "y": <0-1000>}
@@ -49,7 +47,7 @@ Action types:
 - {"type": "wait", "wait_ms": <int>}
 
 JSON format:
-{"actions": [...], "done": false, "risk": "low", "explanation": "<under 12 words>"}"""
+{"actions": [{"type": "..."}], "done": false, "risk": "low", "explanation": "<under 12 words>"}"""
 
 
 def format_ax_elements(
