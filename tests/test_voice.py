@@ -233,10 +233,15 @@ async def test_voice_risky_action_requires_separate_approval(session):
     session.options = VoiceOptions(control=True)
     session.client.safety_status.return_value.state = "ready"
     session.client.ax_snapshot.return_value = SimpleNamespace(
-        app_name="iTerm2", bundle_id="com.googlecode.iterm2", elements=()
+        app_name="iTerm2", bundle_id="com.googlecode.iterm2", elements=(), pid=9, window_title="zsh"
     )
+    # Phase III-B: the fast-path step is bound to the focused shell before its review.
+    session.client.ax_target.return_value = {
+        "pid": 9, "windowTitle": "zsh", "focused": {"role": "AXTextArea"}, "token": "t1"
+    }
     session.client.call.side_effect = [1, True, False, True]
     await utterance(session, "Computer, please type sudo example")
+    session.client.ax_target.assert_awaited_once_with(keyboard=True, bind=True)
     confirmations = [c.args[1]["text"] for c in session.client.call.await_args_list
                      if c.args[0] == "voice.confirm"]
     assert len(confirmations) == 2 and "privilege escalation" in confirmations[1]
@@ -340,9 +345,11 @@ async def test_model_command_uses_fresh_observation_and_separate_guardrail(sessi
         app_name="Notes", bundle_id="com.apple.Notes", pid=7, window_title="Draft",
         window_frame=None, elements=(), truncated=False,
     )
-    session.client.ax_target.return_value = {"pid": 7, "bundleId": "com.apple.Notes", "windowTitle": "Draft"}
+    session.client.ax_target.return_value = {
+        "pid": 7, "bundleId": "com.apple.Notes", "windowTitle": "Draft", "focused": {"role": "AXTextArea"}, "token": "t1"
+    }
     await utterance(session, "Computer, please finish this task.")
-    session.client.ax_target.assert_awaited_once_with()
+    session.client.ax_target.assert_awaited_once_with(keyboard=True, bind=True)
     obs, = session.agent.brain.observations
     assert obs.mode == "run" and not obs.voice and not obs.conversation
     assert session.client.snapshot.await_count == 2
