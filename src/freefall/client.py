@@ -432,14 +432,14 @@ class FreefallClient:
     async def ax_press(self, element_id: int, *, expect: dict[str, Any] | None = None) -> None:
         await self.call("ax.press", _with_expect({"id": element_id}, expect))
 
-    async def ax_target(
-        self, *, x: float | None = None, y: float | None = None, id: int | None = None
-    ) -> dict[str, Any]:
-        """Observe the frontmost app, focused window and control, and an optional target element.
+    async def ax_target(self, **query: Any) -> dict[str, Any]:
+        """Observe the frontmost app, focused window and control, and the action's target(s).
 
+        Accepts `x`/`y`, `id`, `toX`/`toY`, `pointer`, `keyboard` and `bind`. With `bind=True`,
+        freefall-core keeps the native identity of the target and returns a short-lived `token`.
         Unlike `ax_snapshot`, this never replaces the element-id cache used by `ax_press`.
         """
-        params = {k: v for k, v in (("x", x), ("y", y), ("id", id)) if v is not None}
+        params = {k: v for k, v in query.items() if v is not None}
         return dict(await self.call("ax.target", params))
 
     async def app_activate(self, pid: int) -> dict[str, Any]:

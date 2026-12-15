@@ -1,15 +1,20 @@
 """Phase III-B: a confirmed action must not land on a target that changed during review.
 
-``FakeDesktop`` models one app with several document windows. Like ``freefall-core`` it
-answers ``ax.target`` and refuses input whose ``expect`` no longer matches (see
-``TargetGuard.swift``; the Swift rules have their own tests in ``TargetGuardTests.swift``).
+``FakeDesktop`` models one app with document windows and mirrors ``freefall-core``:
+``ax.target`` with ``bind`` returns a description plus a token for a native identity
+(window object, document, focused control, editor value, selection, element, drop target);
+input carrying ``expect`` is refused unless the description, the native identity and the
+element actually under each injection point still match. The Swift rules have their own
+tests in ``TargetGuardTests.swift``.
+
 The confirmation callback stands in for the physical HUD approval and changes the document,
-window or focused control inside the same app before approving, as a user or the app could.
+window, focus or element inside the same app before approving.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import itertools
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from freefall.agent import AgentConfig, FreefallAgent
@@ -26,6 +31,7 @@ from freefall.targets import plan_mismatch, target_query
 
 NOTES_PID = 4242
 TERMINAL_PID = 77
+_tokens = itertools.count(1)
 
 
 def _frame() -> CapturedFrame:
@@ -43,11 +49,11 @@ def _frame() -> CapturedFrame:
     )
 
 
-def _element(eid: int, role: str, title: str, x: float, y: float) -> AXElement:
+def _element(eid: int, role: str, title: str, x: float, y: float, *, pressable: bool = True) -> AXElement:
     return AXElement(
         id=eid, role=role, subrole=None, title=title, description=None, value=None,
         frame=AXRect(x=x, y=y, width=100.0, height=30.0), enabled=True, focused=False,
-        actions=("AXPress",),
+        actions=("AXPress",) if pressable else (),
     )
 
 
@@ -55,7 +61,7 @@ def _rect(r: AXRect) -> dict[str, float]:
     return {"x": r.x, "y": r.y, "width": r.width, "height": r.height}
 
 
-def _target(pid: int, e: AXElement | None) -> dict[str, Any] | None:
+def _describe(pid: int, e: AXElement | None) -> dict[str, Any] | None:
     if e is None:
         return None
     return {"pid": pid, "role": e.role, "label": e.title, "frame": _rect(e.frame)}
@@ -64,12 +70,15 @@ def _target(pid: int, e: AXElement | None) -> dict[str, Any] | None:
 FULL = AXRect(x=0.0, y=0.0, width=1200.0, height=800.0)
 
 
-@dataclass
+@dataclass(eq=False)  # identity, like an AXUIElement for a window
 class Window:
     title: str
     frame: AXRect
     elements: tuple[AXElement, ...]
     focused_id: int | None = None
+    document: str | None = None
+    value: str = ""  # contents of the focused editor (Swift keeps only a digest)
+    selection: tuple[int, ...] = ()
 
 
 @dataclass
@@ -77,7 +86,11 @@ class FakeDesktop:
     windows: dict[str, Window]
     current: str = "A"
     frontmost: int = NOTES_PID
-    ax_cache: dict[int, AXElement] = field(default_factory=dict)
+    bundle_id: str = "com.apple.Notes"
+    app_name: str = "Notes"
+    pointer: tuple[float, float] = (350.0, 215.0)
+    ax_cache: dict[int, tuple[Window, AXElement]] = field(default_factory=dict)
+    bindings: dict[str, tuple[dict[str, Any], tuple]] = field(default_factory=dict)
     dispatched: list[tuple[str, Any]] = field(default_factory=list)
     expects: list[dict[str, Any] | None] = field(default_factory=list)
     target_calls: int = 0
@@ -96,31 +109,72 @@ class FakeDesktop:
                 return e
         return None
 
-    def _observe(self, query: dict[str, Any]) -> dict[str, Any]:
+    # --- the freefall-core contract ---------------------------------------------
+    def _observe(self, query: dict[str, Any]) -> tuple[dict[str, Any], tuple]:
+        """Description for Python and native identity, like AccessibilityInspector.observeTarget."""
         if self.frontmost != NOTES_PID:
-            return {"pid": TERMINAL_PID, "bundleId": "com.apple.Terminal", "windowTitle": "zsh",
-                    "windowFrame": _rect(FULL), "focused": None, "element": None}
+            desc = {"pid": TERMINAL_PID, "bundleId": "com.apple.Terminal", "windowTitle": "zsh",
+                    "windowFrame": _rect(FULL), "focused": None, "element": None, "drop": None}
+            return desc, ("terminal", None, None, None, None, None, None)
         w = self.window
         focused = next((e for e in w.elements if e.id == w.focused_id), None)
-        element = None
+        element = elem_id = drop = drop_id = None
         if "id" in query:
-            cached = self.ax_cache.get(query["id"])
-            # A cached AX element from another window is still readable, like a real AXUIElement.
-            element = _target(NOTES_PID, cached)
-        elif "x" in query:
-            element = _target(NOTES_PID, self._hit(query["x"], query["y"]))
-        return {"pid": NOTES_PID, "bundleId": "com.apple.Notes", "windowTitle": w.title,
-                "windowFrame": _rect(w.frame), "focused": _target(NOTES_PID, focused), "element": element}
+            if query["id"] in self.ax_cache:
+                owner, element = self.ax_cache[query["id"]]
+                elem_id = (id(owner), element.id)
+        elif "x" in query or query.get("pointer"):
+            x, y = (query["x"], query["y"]) if "x" in query else self.pointer
+            element = self._hit(x, y)
+            elem_id = None if element is None else (id(w), element.id)
+        if "toX" in query:
+            drop = self._hit(query["toX"], query["toY"])
+            drop_id = None if drop is None else (id(w), drop.id)
+        desc = {"pid": NOTES_PID, "bundleId": self.bundle_id, "windowTitle": w.title, "windowFrame": _rect(w.frame),
+                "focused": _describe(NOTES_PID, focused), "element": _describe(NOTES_PID, element),
+                "drop": _describe(NOTES_PID, drop)}
+        native = (id(w), w.document, None if focused is None else (id(w), focused.id),
+                  hash(w.value) if focused else None, w.selection, elem_id, drop_id)
+        return desc, native
 
-    def _guard(self, kind: str, payload: Any, expect: dict[str, Any] | None) -> None:
+    @staticmethod
+    def _refusal(query: dict[str, Any], native: tuple) -> str | None:
+        window, _doc, focused, _digest, _sel, element, drop = native
+        if window is None:
+            return "No focused window."
+        if query.get("keyboard") and focused is None:
+            return "No focused control."
+        if ("id" in query or "x" in query or query.get("pointer")) and element is None:
+            return "No element."
+        if "toX" in query and drop is None:
+            return "No drop target."
+        return None
+
+    def _native_at(self, x: float, y: float) -> tuple | None:
+        hit = self._hit(x, y) if self.frontmost == NOTES_PID else None
+        return None if hit is None else (id(self.window), hit.id)
+
+    def _guard(self, kind: str, payload: Any, expect: dict[str, Any] | None,
+               start: tuple[float, float] | None = None, end: tuple[float, float] | None = None) -> None:
         if self.safety != "ready":
             raise FreefallRPCError(self.safety.upper(), "safety")
         self.expects.append(expect)
-        if expect is not None and self._observe(expect["query"]) != expect["target"]:
-            raise FreefallRPCError("TARGET_CHANGED", "The window or document changed.")
+        if expect is not None:
+            query, target = expect["query"], expect["target"]
+            bound = self.bindings.get(target.get("token") or "")
+            if bound is None or bound[0] != query:
+                raise FreefallRPCError("TARGET_UNVERIFIED", "not bound")
+            desc, native = self._observe(query)
+            if self._refusal(query, native) or desc != {k: v for k, v in target.items() if k != "token"} \
+                    or native != bound[1]:
+                raise FreefallRPCError("TARGET_CHANGED", "The target changed.")
+            if start is not None and self._native_at(*start) != bound[1][5]:
+                raise FreefallRPCError("TARGET_CHANGED", "Element at the input point changed.")
+            if end is not None and self._native_at(*end) != bound[1][6]:
+                raise FreefallRPCError("TARGET_CHANGED", "Element at the drop point changed.")
         self.dispatched.append((kind, (self.current, payload)))
 
-    # --- capture -----------------------------------------------------------------
+    # --- capture --------------------------------------------------------------------
     async def configure_capture(self, **_: Any) -> dict[str, Any]:
         return {}
 
@@ -141,18 +195,25 @@ class FakeDesktop:
 
     async def ax_snapshot(self, **_: Any) -> AXSnapshot:
         w = self.window
-        self.ax_cache = {e.id: e for e in w.elements}
-        return AXSnapshot(app_name="Notes", bundle_id="com.apple.Notes", pid=NOTES_PID, window_title=w.title,
+        self.ax_cache = {e.id: (w, e) for e in w.elements}
+        return AXSnapshot(app_name=self.app_name, bundle_id=self.bundle_id, pid=NOTES_PID, window_title=w.title,
                           window_frame=w.frame, elements=w.elements, truncated=False)
 
     async def ax_element_at(self, x: float, y: float) -> AXElement | None:
         return self._hit(x, y)
 
-    async def ax_target(self, **query: Any) -> dict[str, Any]:
+    async def ax_target(self, *, bind: bool = False, **query: Any) -> dict[str, Any]:
         self.target_calls += 1
         if self.target_error is not None:
             raise self.target_error
-        return self._observe(query)
+        desc, native = self._observe(query)
+        if not bind:
+            return desc
+        if self._refusal(query, native):
+            raise FreefallRPCError("TARGET_UNVERIFIED", self._refusal(query, native) or "")
+        token = f"t{next(_tokens)}"
+        self.bindings[token] = (dict(query), native)
+        return {**desc, "token": token}
 
     async def app_activate(self, pid: int) -> dict[str, Any]:
         self.activated.append(pid)
@@ -163,15 +224,24 @@ class FakeDesktop:
         if False:
             yield None
 
-    # --- input -------------------------------------------------------------------
+    # --- input -------------------------------------------------------------------------
     async def click(self, x: float, y: float, *, expect: dict[str, Any] | None = None, **_: Any) -> None:
-        self._guard("click", (x, y), expect)
+        self._guard("click", (x, y), expect, start=(x, y))
+
+    async def drag(self, fx: float, fy: float, tx: float, ty: float, *, expect: dict[str, Any] | None = None,
+                   **_: Any) -> None:
+        self._guard("drag", (fx, fy, tx, ty), expect, start=(fx, fy), end=(tx, ty))
+
+    async def scroll(self, *, delta_x: int = 0, delta_y: int = 0, x: float | None = None, y: float | None = None,
+                     expect: dict[str, Any] | None = None) -> None:
+        point = (x, y) if x is not None and y is not None else self.pointer
+        self._guard("scroll", (point, delta_y), expect, start=point if expect else None)
 
     async def type_text(self, text: str, *, expect: dict[str, Any] | None = None, **_: Any) -> None:
         self._guard("type", (self.window.focused_id, text), expect)
 
-    async def press_key(self, key: str, *, expect: dict[str, Any] | None = None, **_: Any) -> None:
-        self._guard("key", key, expect)
+    async def press_key(self, key: str, *, expect: dict[str, Any] | None = None, **kw: Any) -> None:
+        self._guard("key", (key, tuple(kw.get("modifiers") or ())), expect)
 
     async def ax_press(self, element_id: int, *, expect: dict[str, Any] | None = None) -> None:
         self._guard("ax_press", element_id, expect)
@@ -180,18 +250,20 @@ class FakeDesktop:
 DELETE = _element(1, "AXButton", "Delete Note", 300, 200)
 BODY = _element(2, "AXTextArea", "Note body", 300, 300)
 SEARCH = _element(3, "AXSearchField", "Search", 20, 10)
+FOLDER = _element(5, "AXRow", "Archive folder", 20, 400)
 
 
 def _desktop(**windows: Window) -> FakeDesktop:
     return FakeDesktop(windows=windows or {
-        "A": Window("Scratch note", FULL, (DELETE, BODY, SEARCH), focused_id=2),
+        "A": Window("Scratch note", FULL, (DELETE, BODY, SEARCH, FOLDER), focused_id=2, value="scratch"),
         # Same app, same layout: a different document now sits under the same point.
-        "B": Window("Tax records", FULL, (DELETE, BODY, SEARCH), focused_id=2),
+        "B": Window("Tax records", FULL, (DELETE, BODY, SEARCH, FOLDER), focused_id=2, value="taxes"),
     })
 
 
 def _agent(desktop: FakeDesktop, turns: list[PlanTurn], on_confirm=None, **cfg: Any) -> FreefallAgent:
-    config = AgentConfig(max_steps=len(turns) + 1, settle_delay_s=0.0, enable_fast_path=False, **cfg)
+    config = AgentConfig(max_steps=len(turns) + 1, settle_delay_s=0.0, enable_fast_path=False)
+    config = replace(config, **cfg)
     return FreefallAgent(desktop, MockBrain(turns), config, on_confirm=on_confirm)  # type: ignore[arg-type]
 
 
@@ -214,6 +286,10 @@ def _approve_after(change) -> Any:
     return approve
 
 
+def _switch_to(desktop: FakeDesktop, name: str):
+    return lambda: setattr(desktop, "current", name)
+
+
 # ----------------------------------------------------------------------------------
 # Reproduction and same-app switches during review
 # ----------------------------------------------------------------------------------
@@ -222,8 +298,7 @@ def _approve_after(change) -> Any:
 async def test_document_switch_during_review_refuses_click() -> None:
     """Reproduces the Phase III-B issue: on main, this click landed on "Tax records"."""
     desktop = _desktop()
-    approve = _approve_after(lambda: setattr(desktop, "current", "B"))
-    result = await _agent(desktop, [_risky(CLICK_DELETE)], approve).run("delete the scratch note")
+    result = await _agent(desktop, [_risky(CLICK_DELETE)], _approve_after(_switch_to(desktop, "B"))).run("delete")
 
     assert desktop.dispatched == []
     assert result.status == "declined" and "approved target changed" in result.summary
@@ -235,8 +310,39 @@ async def test_window_switch_with_same_title_refuses_click() -> None:
         A=Window("Untitled", FULL, (DELETE,)),
         B=Window("Untitled", AXRect(x=80.0, y=60.0, width=900.0, height=700.0), (DELETE,)),
     )
-    approve = _approve_after(lambda: setattr(desktop, "current", "B"))
-    result = await _agent(desktop, [_risky(CLICK_DELETE)], approve).run("delete")
+    result = await _agent(desktop, [_risky(CLICK_DELETE)], _approve_after(_switch_to(desktop, "B"))).run("delete")
+    assert desktop.dispatched == [] and result.status == "declined"
+
+
+async def test_identical_looking_windows_refuse_click() -> None:
+    """Codex probe 3: same title, bounds and controls; only native identity differs."""
+    desktop = _desktop(
+        A=Window("Untitled", FULL, (DELETE, BODY), focused_id=2),
+        B=Window("Untitled", FULL, (DELETE, BODY), focused_id=2),
+    )
+    result = await _agent(desktop, [_risky(CLICK_DELETE)], _approve_after(_switch_to(desktop, "B"))).run("delete")
+    assert desktop.dispatched == [] and result.status == "declined"
+
+
+async def test_document_swapped_into_reused_editor_refuses_typing() -> None:
+    """Codex probe 3: the same window and editor show a different note."""
+    desktop = _desktop()
+
+    def swap_note() -> None:
+        desktop.window.value = "a different note"
+
+    result = await _agent(desktop, [_risky(Action(kind="type", text="rm -rf ~"))], _approve_after(swap_note)).run("t")
+    assert desktop.dispatched == [] and result.status == "declined"
+
+
+async def test_selected_document_change_refuses_click() -> None:
+    desktop = _desktop()
+    desktop.window.selection = (1,)
+
+    def select_other() -> None:
+        desktop.window.selection = (2,)
+
+    result = await _agent(desktop, [_risky(CLICK_DELETE)], _approve_after(select_other)).run("delete")
     assert desktop.dispatched == [] and result.status == "declined"
 
 
@@ -255,22 +361,124 @@ async def test_element_change_under_point_refuses_click() -> None:
     assert desktop.dispatched == [] and result.status == "declined"
 
 
-async def test_unchanged_target_dispatches_once_with_expectation() -> None:
+async def test_unchanged_target_dispatches_once_with_bound_expectation() -> None:
     desktop = _desktop()
     approve = _approve_after(lambda: None)
     result = await _agent(desktop, [_risky(CLICK_DELETE)], approve).run("delete")
     assert result.status == "completed"
     assert desktop.dispatched == [("click", ("A", (350.0, 215.0)))]
-    assert desktop.expects[0] == {"query": {"x": 350.0, "y": 215.0}, "target": desktop._observe({"x": 350.0, "y": 215.0})}
+    expect = desktop.expects[0]
+    assert expect["query"] == {"x": 350.0, "y": 215.0} and expect["target"]["token"] in desktop.bindings
     assert approve.asked == [CLICK_DELETE.summary()]
 
 
 async def test_ax_press_is_bound_to_cached_element_across_document_switch() -> None:
     desktop = _desktop()
-    approve = _approve_after(lambda: setattr(desktop, "current", "B"))
     press = Action(kind="ax_press", element_id=DELETE.id)
-    result = await _agent(desktop, [_risky(press)], approve).run("delete")
+    result = await _agent(desktop, [_risky(press)], _approve_after(_switch_to(desktop, "B"))).run("delete")
     assert desktop.dispatched == [] and result.status == "declined"
+
+
+async def test_ax_press_fallback_click_refuses_replaced_element_at_center() -> None:
+    """Codex probe 4: the cached element lacks AXPress and another element now sits at its center."""
+    unpressable = _element(1, "AXButton", "Delete Note", 300, 200, pressable=False)
+    impostor = _element(4, "AXButton", "Delete Note", 300, 200)
+    desktop = _desktop(A=Window("Scratch note", FULL, (unpressable, BODY), focused_id=2))
+
+    def replace_button() -> None:
+        desktop.window.elements = (impostor, BODY)
+
+    press = Action(kind="ax_press", element_id=1)
+    result = await _agent(desktop, [_risky(press)], _approve_after(replace_button)).run("delete")
+    assert desktop.dispatched == [] and result.status == "declined"
+    assert desktop.expects == [{"query": {"id": 1}, "target": desktop.expects[0]["target"]}]
+
+
+async def test_ax_press_fallback_click_proceeds_on_unchanged_element() -> None:
+    unpressable = _element(1, "AXButton", "Delete Note", 300, 200, pressable=False)
+    desktop = _desktop(A=Window("Scratch note", FULL, (unpressable, BODY), focused_id=2))
+    result = await _agent(desktop, [_risky(Action(kind="ax_press", element_id=1))], _approve_after(lambda: None)).run("d")
+    assert result.status == "completed" and desktop.dispatched == [("click", ("A", (350.0, 215.0)))]
+
+
+# ----------------------------------------------------------------------------------
+# Every place input lands is bound: drag endpoints, pointer scrolling, keyboard focus
+# ----------------------------------------------------------------------------------
+
+DRAG = Action(kind="drag", from_x=350.0, from_y=215.0, to_x=70.0, to_y=415.0)
+
+
+async def test_drag_binds_both_endpoints() -> None:
+    desktop = _desktop()
+    trash = _element(5, "AXRow", "Recently Deleted", 20, 400)
+
+    def change_drop() -> None:
+        desktop.window.elements = (DELETE, BODY, SEARCH, trash)
+
+    result = await _agent(desktop, [_risky(DRAG)], _approve_after(change_drop)).run("drag")
+    assert desktop.dispatched == [] and result.status == "declined"
+
+    desktop = _desktop()
+    result = await _agent(desktop, [_risky(DRAG)], _approve_after(lambda: None)).run("drag")
+    assert result.status == "completed" and desktop.dispatched[0][0] == "drag"
+
+
+async def test_scroll_without_coordinates_binds_the_element_under_the_pointer() -> None:
+    desktop = _desktop()
+    scroll = Action(kind="scroll", delta_y=-300)
+    result = await _agent(desktop, [_risky(scroll)], _approve_after(lambda: setattr(desktop, "pointer", (50.0, 20.0)))).run("s")
+    assert desktop.dispatched == [] and result.status == "declined"
+    assert desktop.target_calls == 1  # bound with {"pointer": True}, not the frontmost app alone
+
+
+async def test_missing_focus_refuses_keyboard_input_without_asking() -> None:
+    """Codex probe 2: no focused control at capture and through approval."""
+    desktop = _desktop()
+    desktop.window.focused_id = None
+    approve = _approve_after(lambda: None)
+    result = await _agent(desktop, [_risky(Action(kind="type", text="hello"))], approve).run("type")
+    assert approve.asked == [] and desktop.dispatched == []
+    assert result.status == "declined" and "could not be verified" in result.summary
+
+
+# ----------------------------------------------------------------------------------
+# Fast path uses the same review and binding (Codex probe 1)
+# ----------------------------------------------------------------------------------
+
+
+def _finder() -> FakeDesktop:
+    files = _element(6, "AXOutline", "Files", 0, 50)
+    desktop = _desktop(
+        A=Window("Documents", FULL, (files,), focused_id=6, selection=(11,)),
+        B=Window("Taxes", FULL, (files,), focused_id=6, selection=(11,)),
+    )
+    desktop.bundle_id, desktop.app_name = "com.apple.finder", "Finder"
+    return desktop
+
+
+async def test_fast_path_cmd_delete_is_bound_and_refused_after_switch() -> None:
+    desktop = _finder()
+    approve = _approve_after(_switch_to(desktop, "B"))
+    result = await _agent(desktop, [], approve, enable_fast_path=True).run("press cmd+delete")
+    assert approve.asked, "Finder Cmd+Delete must still be reviewed"
+    assert desktop.dispatched == [] and result.status == "declined"
+    assert desktop.expects and desktop.expects[0]["query"] == {"keyboard": True}
+
+
+async def test_fast_path_cmd_delete_proceeds_on_unchanged_target() -> None:
+    desktop = _finder()
+    result = await _agent(desktop, [], _approve_after(lambda: None), enable_fast_path=True).run("press cmd+delete")
+    assert result.status == "completed" and desktop.dispatched == [("key", ("A", ("delete", ("cmd",))))]
+
+
+async def test_fast_path_risky_terminal_typing_is_bound() -> None:
+    prompt = _element(7, "AXTextArea", "shell", 0, 0)
+    desktop = _desktop(A=Window("zsh — 1", FULL, (prompt,), focused_id=7),
+                       B=Window("zsh — 2", FULL, (prompt,), focused_id=7))
+    desktop.bundle_id, desktop.app_name = "com.apple.Terminal", "Terminal"
+    approve = _approve_after(_switch_to(desktop, "B"))
+    result = await _agent(desktop, [], approve, enable_fast_path=True).run("type rm -rf ~/Documents")
+    assert approve.asked and desktop.dispatched == [] and result.status == "declined"
 
 
 # ----------------------------------------------------------------------------------
@@ -293,7 +501,7 @@ async def test_screen_moved_on_since_planning_replans_without_asking() -> None:
 
     async def snapshot_then_switch(**kw: Any) -> AXSnapshot:
         snap = await real_snapshot(**kw)
-        desktop.current = "B" if desktop.current == "A" else desktop.current
+        desktop.current = "B"
         return snap
 
     desktop.ax_snapshot = snapshot_then_switch  # type: ignore[method-assign]
@@ -314,7 +522,7 @@ async def test_renumbered_ax_cache_is_not_pressed() -> None:
 
     async def snapshot_then_renumber(**kw: Any) -> AXSnapshot:
         snap = await real_snapshot(**kw)
-        desktop.ax_cache = {DELETE.id: SEARCH}  # e.g. a voice prefetch replaced the shared cache
+        desktop.ax_cache = {DELETE.id: (desktop.window, SEARCH)}  # e.g. a voice prefetch replaced the cache
         return snap
 
     desktop.ax_snapshot = snapshot_then_renumber  # type: ignore[method-assign]
@@ -356,7 +564,7 @@ async def test_declined_review_dispatches_nothing() -> None:
 
 async def test_unconfirmed_and_auto_approved_actions_are_unchanged() -> None:
     desktop = _desktop()
-    plain = PlanTurn(explanation="Save", actions=(Action(kind="click", x=150.0, y=215.0),), done=True)
+    plain = PlanTurn(explanation="Save", actions=(Action(kind="click", x=150.0, y=315.0),), done=True)
     assert (await _agent(desktop, [plain]).run("save")).status == "completed"
     assert desktop.target_calls == 0 and desktop.expects == [None]
 
@@ -406,10 +614,11 @@ async def test_voice_style_confirmation_never_reactivates_apps() -> None:
 def test_target_query_per_action_kind() -> None:
     assert target_query(CLICK_DELETE) == {"x": 350.0, "y": 215.0}
     assert target_query(Action(kind="ax_press", element_id=4)) == {"id": 4}
-    assert target_query(Action(kind="drag", from_x=1.0, from_y=2.0, to_x=3.0, to_y=4.0)) == {"x": 1.0, "y": 2.0}
-    assert target_query(Action(kind="type", text="hi")) == {}
-    assert target_query(Action(kind="key", key="return")) == {}
-    assert target_query(Action(kind="scroll", delta_y=-3)) == {}
+    assert target_query(DRAG) == {"x": 350.0, "y": 215.0, "toX": 70.0, "toY": 415.0}
+    assert target_query(Action(kind="type", text="hi")) == {"keyboard": True}
+    assert target_query(Action(kind="key", key="return")) == {"keyboard": True}
+    assert target_query(Action(kind="scroll", delta_y=-3)) == {"pointer": True}
+    assert target_query(Action(kind="scroll", delta_y=-3, x=1.0, y=2.0)) == {"x": 1.0, "y": 2.0}
     assert target_query(Action(kind="open_app", app="Notes")) is None
     assert target_query(Action(kind="wait", wait_ms=100)) is None
 

@@ -334,9 +334,10 @@ public final class AccessibilityInspector: @unchecked Sendable {
 
     // MARK: - Target Verification (Phase III-B)
 
-    /// Observes the frontmost app, focused window, focused control and the element an action
-    /// targets. Reads but never replaces the `ax.snapshot` cache, so element ids stay valid.
-    public func observeTarget(_ query: TargetQuery) throws -> TargetObservation {
+    /// Observes the frontmost app, focused window and control, and the element(s) an action
+    /// targets. Returns a description for Python and a native identity that stays in Swift.
+    /// Reads but never replaces the `ax.snapshot` cache, so element ids stay valid.
+    public func observeTarget(_ query: TargetQuery) throws -> (TargetObservation, NativeIdentity) {
         guard Self.hasAccessibilityPermission() else {
             throw RPCError(code: RPCErrorCode.targetUnverified, message: "Accessibility permission is required to verify the target.")
         }
@@ -347,15 +348,25 @@ public final class AccessibilityInspector: @unchecked Sendable {
         let appElement = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElement, Self.messagingTimeoutSeconds)
 
+        var identity = NativeIdentity()
         var windowTitle: String?
         var windowFrame: AXRect?
         if let window = Self.copyElementAttribute(appElement, attribute: kAXFocusedWindowAttribute) {
             AXUIElementSetMessagingTimeout(window, Self.messagingTimeoutSeconds)
             windowTitle = Self.copyStringAttribute(window, attribute: kAXTitleAttribute)
             windowFrame = Self.copyFrame(window)
+            identity.window = NativeRef(window)
+            identity.document = Self.copyStringAttribute(window, attribute: kAXDocumentAttribute)
         }
-        let focused = Self.copyElementAttribute(appElement, attribute: kAXFocusedUIElementAttribute)
-            .flatMap(Self.targetElement)
+
+        var focused: TargetElement?
+        if let control = Self.copyElementAttribute(appElement, attribute: kAXFocusedUIElementAttribute) {
+            focused = Self.targetElement(control)
+            identity.focused = NativeRef(control)
+            identity.focusedValueDigest = Self.valueDigest(control)
+            identity.selection = (Self.copyElementArrayAttribute(control, attribute: kAXSelectedRowsAttribute)
+                ?? Self.copyElementArrayAttribute(control, attribute: kAXSelectedChildrenAttribute))?.map { NativeRef($0) }
+        }
 
         var element: TargetElement?
         if let id = query.id {
@@ -363,21 +374,64 @@ public final class AccessibilityInspector: @unchecked Sendable {
                 throw RPCError(code: RPCErrorCode.targetUnverified, message: "Element \(id) can no longer be read.")
             }
             element = resolved
-        } else if let x = query.x, let y = query.y {
-            guard let hit = Self.hitElement(x: x, y: y), let resolved = Self.targetElement(hit) else {
+            identity.element = NativeRef(ref.element)
+        } else if let point = Self.queryPoint(query) {
+            guard let hit = Self.hitElement(x: point.x, y: point.y), let resolved = Self.targetElement(hit) else {
                 throw RPCError(code: RPCErrorCode.targetUnverified, message: "No readable element at the target point.")
             }
             element = resolved
+            identity.element = NativeRef(hit)
         }
 
-        return TargetObservation(
+        var drop: TargetElement?
+        if let toX = query.toX, let toY = query.toY {
+            guard let hit = Self.hitElement(x: toX, y: toY), let resolved = Self.targetElement(hit) else {
+                throw RPCError(code: RPCErrorCode.targetUnverified, message: "No readable element at the drop point.")
+            }
+            drop = resolved
+            identity.drop = NativeRef(hit)
+        }
+
+        let observation = TargetObservation(
             pid: pid,
             bundleId: frontApp.bundleIdentifier,
             windowTitle: windowTitle,
             windowFrame: windowFrame,
             focused: focused,
-            element: element
+            element: element,
+            drop: drop
         )
+        return (observation, identity)
+    }
+
+    /// The element that pointer input at this point would reach right now (nil if none).
+    public func nativeHit(x: Double, y: Double) -> NativeRef? {
+        guard Self.hasAccessibilityPermission() else { return nil }
+        return Self.hitElement(x: x, y: y).map { NativeRef($0) }
+    }
+
+    /// Current pointer location in canonical top-left logical points.
+    public static func pointerLocation() -> CGPoint? {
+        CGEvent(source: nil)?.location
+    }
+
+    private static func queryPoint(_ query: TargetQuery) -> CGPoint? {
+        if let x = query.x, let y = query.y { return CGPoint(x: x, y: y) }
+        if query.pointer == true { return pointerLocation() }
+        return nil
+    }
+
+    /// Digest of the control's value, kept in Swift only. Distinguishes documents in a reused editor.
+    private static func valueDigest(_ element: AXUIElement) -> Int? {
+        guard let value = copyAttribute(element, attribute: kAXValueAttribute) else { return nil }
+        var hasher = Hasher()
+        if let string = value as? String {
+            hasher.combine(string)
+        } else {
+            hasher.combine(Int(CFHash(value)))
+            hasher.combine(Int(CFGetTypeID(value)))
+        }
+        return hasher.finalize()
     }
 
     /// Opaque identity of the frontmost app's focused window and control, compared with `CFEqual`.

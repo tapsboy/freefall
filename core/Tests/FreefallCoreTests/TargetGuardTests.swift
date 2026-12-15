@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import os
 @testable import FreefallCoreLib
 
 /// Phase III-B: an approved action must be refused when its target changed inside the same app.
@@ -80,5 +81,80 @@ struct TargetGuardTests {
         let decoded = try TargetGuard.decode(try JSONValue.fromEncodable(expectation))
         #expect(decoded == expectation)
         #expect(throws: RPCError.self) { try TargetGuard.decode(.object(["query": .object([:])])) }
+    }
+
+    // MARK: Native identity (Codex review of #9)
+
+    private func ref(_ name: String) -> NativeRef { NativeRef(name as NSString) }
+
+    private func identity(
+        window: String? = "win-A", document: String? = nil, focused: String? = "editor",
+        digest: Int? = 1, selection: [String]? = nil, element: String? = "delete", drop: String? = nil
+    ) -> NativeIdentity {
+        NativeIdentity(
+            window: window.map(ref), document: document, focused: focused.map(ref), focusedValueDigest: digest,
+            selection: selection?.map(ref), element: element.map(ref), drop: drop.map(ref)
+        )
+    }
+
+    private let click = TargetQuery(x: 350, y: 215)
+    private let typing = TargetQuery(keyboard: true)
+
+    @Test("Identical-looking windows differ by native identity")
+    func identicalWindows() {
+        #expect(TargetGuard.nativeMismatch(bound: identity(), now: identity(), query: click) == nil)
+        #expect(TargetGuard.nativeMismatch(bound: identity(), now: identity(window: "win-B"), query: click) == "A different window is in front.")
+    }
+
+    @Test("A document swapped into a reused editor or list selection is refused")
+    func reusedEditor() {
+        #expect(TargetGuard.nativeMismatch(bound: identity(), now: identity(digest: 2), query: typing) == "The document or selection changed.")
+        #expect(TargetGuard.nativeMismatch(bound: identity(selection: ["row-1"]), now: identity(selection: ["row-2"]), query: click)
+            == "The document or selection changed.")
+        #expect(TargetGuard.nativeMismatch(bound: identity(document: "file:///a"), now: identity(document: "file:///b"), query: click)
+            == "The document changed.")
+    }
+
+    @Test("Keyboard input needs a focused control at binding and at dispatch")
+    func keyboardNeedsFocus() {
+        #expect(TargetGuard.bindingRefusal(query: typing, identity: identity(focused: nil)) != nil)
+        #expect(TargetGuard.nativeMismatch(bound: identity(), now: identity(focused: nil), query: typing) != nil)
+        // Two missing values must never compare equal for keyboard input.
+        #expect(TargetGuard.nativeMismatch(bound: identity(focused: nil), now: identity(focused: nil), query: typing) != nil)
+    }
+
+    @Test("Binding requires a focused window and every requested element")
+    func bindingNeedsEvidence() {
+        #expect(TargetGuard.bindingRefusal(query: click, identity: identity(window: nil)) != nil)
+        #expect(TargetGuard.bindingRefusal(query: click, identity: identity(element: nil)) != nil)
+        #expect(TargetGuard.bindingRefusal(query: TargetQuery(x: 1, y: 2, toX: 3, toY: 4), identity: identity()) != nil)
+        #expect(TargetGuard.bindingRefusal(query: TargetQuery(x: 1, y: 2, toX: 3, toY: 4), identity: identity(drop: "folder")) == nil)
+    }
+
+    @Test("The element under each injection point must be the bound element")
+    func injectionPoints() {
+        let bound = identity(drop: "folder")
+        #expect(TargetGuard.injectionMismatch(bound: bound, start: .some(ref("delete"))) == nil)
+        // AXPress fallback: the cached element is intact but another element now sits at its center.
+        #expect(TargetGuard.injectionMismatch(bound: bound, start: .some(ref("element-4"))) != nil)
+        #expect(TargetGuard.injectionMismatch(bound: bound, start: .some(nil)) != nil)
+        #expect(TargetGuard.injectionMismatch(bound: bound, start: .some(ref("delete")), end: .some(ref("trash")))
+            == "The element at the drop point is not the approved drop target.")
+        #expect(TargetGuard.injectionMismatch(bound: bound, start: .some(ref("delete")), end: .some(ref("folder"))) == nil)
+    }
+
+    @Test("Bindings expire and only match the query they were bound for")
+    func bindingsLifetime() {
+        let clock = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+        let bindings = TargetBindings(now: { clock.withLock { $0 } })
+        let token = bindings.bind(query: click, identity: identity())
+        #expect(bindings.identity(token: token, query: click) == identity())
+        #expect(bindings.identity(token: token, query: TargetQuery(x: 1, y: 1)) == nil)
+        #expect(bindings.identity(token: "forged", query: click) == nil)
+        clock.withLock { $0 += .seconds(61) }
+        #expect(bindings.identity(token: token, query: click) == nil)
+        let fresh = bindings.bind(query: click, identity: identity())
+        bindings.removeAll()
+        #expect(bindings.identity(token: fresh, query: click) == nil)
     }
 }

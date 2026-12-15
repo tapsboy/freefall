@@ -26,17 +26,23 @@ FRAME_TOLERANCE = 4.0
 
 
 def target_query(action: Action) -> dict[str, Any] | None:
-    """What ``ax.target`` should resolve for this action; ``None`` when it has no UI target."""
+    """What ``ax.target`` should resolve for this action; ``None`` when it has no UI target.
+
+    Must name every place the input will actually land: both drag endpoints, the pointer for a
+    scroll without coordinates, and the focused control for keyboard input.
+    """
     if action.kind in ("click", "double_click", "right_click") and action.x is not None and action.y is not None:
         return {"x": action.x, "y": action.y}
-    if action.kind == "drag" and action.from_x is not None and action.from_y is not None:
-        return {"x": action.from_x, "y": action.from_y}
+    if action.kind == "drag" and None not in (action.from_x, action.from_y, action.to_x, action.to_y):
+        return {"x": action.from_x, "y": action.from_y, "toX": action.to_x, "toY": action.to_y}
     if action.kind == "ax_press" and action.element_id is not None:
         return {"id": action.element_id}
     if action.kind == "scroll":
-        return {"x": action.x, "y": action.y} if action.x is not None and action.y is not None else {}
+        if action.x is not None and action.y is not None:
+            return {"x": action.x, "y": action.y}
+        return {"pointer": True}  # scrolling lands under the pointer, not in the frontmost app
     if action.kind in ("type", "key"):
-        return {}  # keyboard input lands on the focused control: app, window and focus suffice
+        return {"keyboard": True}  # requires a focused control as positive evidence
     return None  # open_app, move, wait: no UI target to bind
 
 
@@ -87,15 +93,17 @@ async def capture_expectation(client: Any, action: Action, ax_snapshot: AXSnapsh
     if not hasattr(client, "ax_target"):
         return TargetCheck(refusal="This freefall-core cannot verify targets. Rebuild and restart the daemon.")
     try:
-        observed = await client.ax_target(**query)
+        observed = await client.ax_target(**query, bind=True)
     except FreefallRPCError as exc:
         if exc.is_yielded or exc.is_stopped:
             raise
         return TargetCheck(refusal=f"The target could not be verified: {exc.message}")
     except (FreefallError, OSError) as exc:
         return TargetCheck(refusal=f"The target could not be verified: {exc}")
-    if not isinstance(observed, dict):
+    if not isinstance(observed, dict) or not isinstance(observed.get("token"), str):
         return TargetCheck(refusal="The target could not be verified: unexpected ax.target response.")
+    if query.get("keyboard") and not observed.get("focused"):
+        return TargetCheck(refusal="No focused control is known to receive the keyboard input.")
     reason = plan_mismatch(observed, action, ax_snapshot)
     if reason:
         return TargetCheck(refusal=reason, replan=ax_snapshot is not None)

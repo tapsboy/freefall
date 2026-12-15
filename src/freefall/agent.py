@@ -76,6 +76,20 @@ class AgentResult:
     history: tuple[StepRecord, ...] = field(default_factory=tuple)
 
 
+@dataclass(frozen=True, slots=True)
+class _Review:
+    """Outcome of the Phase III-B review of one action."""
+
+    outcome: Literal["proceed", "replan", "refused", "declined"]
+    expect: dict[str, Any] | None = None
+    reason: str = ""
+
+    def summary(self, action: Action) -> str:
+        if self.outcome == "declined":
+            return f"Declined confirmation for {action.summary()}."
+        return f"Did not ask to {action.summary()}: {self.reason}"
+
+
 def _find_ax_element(ax_snapshot: AXSnapshot | None, element_id: int | None) -> AXElement | None:
     if ax_snapshot is None or element_id is None:
         return None
@@ -638,88 +652,42 @@ class FreefallAgent:
                     ax_snapshot=ax_snapshot,
                     client=self.client,
                 )
-                expect: dict[str, Any] | None = None
-                if decision.requires_confirmation and not self.config.auto_approve:
-                    # Phase III-B: bind the approval to the target on screen right now.
-                    try:
-                        check = await capture_expectation(self.client, action, ax_snapshot)
-                    except FreefallRPCError as exc:
-                        if exc.is_stopped:
-                            return AgentResult(
-                                status="stopped",
-                                mode="run",
-                                steps=len(history),
-                                summary="Stopped by user.",
-                                history=tuple(history),
-                            )
-                        self._safety_state = "yielded"
-                        self._yield_event.set()
-                        batch_outcome = "yielded"
-                        break
-                    if check.refusal and check.replan:
-                        # Nothing has been approved: drop the rest of this batch and plan again.
-                        executed.append(f"stale-plan:{action.summary()}")
-                        batch_outcome = "target_changed"
-                        break
-                    if check.refusal:
-                        executed.append(f"unverified-target:{action.summary()}")
-                        self._write_trace(step, obs, turn, tuple(executed))
+                try:
+                    review = await self._review(action, decision, ax_snapshot)
+                except FreefallRPCError as exc:
+                    if exc.is_stopped:
                         return AgentResult(
-                            status="declined",
+                            status="stopped",
                             mode="run",
                             steps=len(history),
-                            summary=f"Did not ask to {action.summary()}: {check.refusal}",
+                            summary="Stopped by user.",
                             history=tuple(history),
                         )
-                    expect = check.expect
-                    approved = await self._confirm_action(action, decision)
-                    if not approved:
-                        self._write_trace(step, obs, turn, tuple(executed))
-                        return AgentResult(
-                            status="declined",
-                            mode="run",
-                            steps=len(history),
-                            summary=f"Declined confirmation for {action.summary()}.",
-                            history=tuple(history),
-                        )
+                    if not exc.is_yielded:
+                        raise
+                    self._safety_state = "yielded"
+                    self._yield_event.set()
+                    batch_outcome = "yielded"
+                    break
+                if review.outcome == "replan":
+                    # Nothing has been approved: drop the rest of this batch and plan again.
+                    executed.append(f"stale-plan:{action.summary()}")
+                    batch_outcome = "target_changed"
+                    break
+                if review.outcome != "proceed":
+                    executed.append(f"{review.outcome}:{action.summary()}")
+                    self._write_trace(step, obs, turn, tuple(executed))
+                    return AgentResult(
+                        status="declined",
+                        mode="run",
+                        steps=len(history),
+                        summary=review.summary(action),
+                        history=tuple(history),
+                    )
 
                 try:
-                    if expect is not None and self.config.restore_target_after_confirm:
-                        await self._restore_target_app(expect)
-                    elem = _find_ax_element(ax_snapshot, action.element_id) if action.kind == "ax_press" else None
-                    if (
-                        action.kind == "ax_press"
-                        and elem is not None
-                        and elem.frame.width > 0
-                        and elem.frame.height > 0
-                        and "AXPress" not in elem.actions
-                    ):
-                        await self._dispatch_action(
-                            Action(kind="click", x=elem.frame.center_x, y=elem.frame.center_y), expect=expect
-                        )
-                        last_action_key = act_key
-                        label = (elem.display_label or "").replace("\n", " ").strip()
-                        executed.append(f'click(#{elem.id} "{label[:40]}")' if label else f"click(#{elem.id})")
-                    else:
-                        try:
-                            await self._dispatch_action(action, expect=expect)
-                            last_action_key = act_key
-                            executed.append(_describe_action(action, ax_snapshot))
-                        except FreefallRPCError as exc:
-                            if (
-                                exc.code == "AX_FAILED"
-                                and action.kind == "ax_press"
-                                and elem is not None
-                                and elem.frame.width > 0
-                                and elem.frame.height > 0
-                            ):
-                                await self.client.click(
-                                    elem.frame.center_x, elem.frame.center_y, **_expect_kwargs(expect)
-                                )
-                                last_action_key = act_key
-                                executed.append(f"click-fallback(#{elem.id})")
-                            else:
-                                raise
+                    executed.append(await self._dispatch_reviewed(action, review.expect, ax_snapshot))
+                    last_action_key = act_key
 
                     if (
                         idx + 1 < len(turn.actions)
@@ -843,21 +811,22 @@ class FreefallAgent:
         labels: list[str] = []
         for action in fp.actions:
             decision = await evaluate_action(action, turn_risk="low", ax_snapshot=ax_snapshot, client=self.client)
-            if decision.requires_confirmation and not self.config.auto_approve:
-                approved = await self._confirm_action(action, decision)
-                if not approved:
+            try:
+                review = await self._review(action, decision, ax_snapshot)
+                if review.outcome != "proceed":
+                    # No planner to fall back on: any refusal ends the fast path.
+                    return AgentResult(status="declined", mode="run", steps=0, summary=review.summary(action))
+                labels.append(await self._dispatch_reviewed(action, review.expect, ax_snapshot))
+            except FreefallRPCError as exc:
+                if exc.is_stopped or exc.is_yielded:
+                    return AgentResult(status="stopped", mode="run", steps=0, summary=exc.message)
+                if exc.is_target_error:
                     return AgentResult(
                         status="declined",
                         mode="run",
                         steps=0,
-                        summary=f"Declined confirmation for {action.summary()}.",
+                        summary=f"Nothing was done because the approved target changed: {exc.message}",
                     )
-            try:
-                await self._dispatch_action(action)
-                labels.append(action.summary())
-            except FreefallRPCError as exc:
-                if exc.is_stopped or exc.is_yielded:
-                    return AgentResult(status="stopped", mode="run", steps=0, summary=exc.message)
                 raise
 
         turn = PlanTurn(explanation=fp.explanation, actions=fp.actions, done=True, summary=fp.explanation)
@@ -890,6 +859,46 @@ class FreefallAgent:
         self._yield_event.clear()
         await self.client.set_overlay_mode("active")
         return True
+
+    async def _review(self, action: Action, decision: GuardrailDecision, ax_snapshot: AXSnapshot | None) -> _Review:
+        """Phase III-B review shared by the VLM loop and the fast path.
+
+        Bind the target on screen now, then ask. Unconfirmed and auto-approved actions proceed
+        unbound. Yield and Stop errors propagate to the caller.
+        """
+        if not decision.requires_confirmation or self.config.auto_approve:
+            return _Review("proceed")
+        check = await capture_expectation(self.client, action, ax_snapshot)
+        if check.refusal:
+            return _Review("replan" if check.replan else "refused", reason=check.refusal)
+        if not await self._confirm_action(action, decision):
+            return _Review("declined")
+        return _Review("proceed", expect=check.expect)
+
+    async def _dispatch_reviewed(
+        self, action: Action, expect: dict[str, Any] | None, ax_snapshot: AXSnapshot | None
+    ) -> str:
+        """Dispatch one action, with the AXPress click fallbacks, and return its trace label.
+
+        Every path sends the same `expect`; freefall-core then checks the element actually under
+        the fallback click against the approved element, not just the cached id.
+        """
+        if expect is not None and self.config.restore_target_after_confirm:
+            await self._restore_target_app(expect)
+        elem = _find_ax_element(ax_snapshot, action.element_id) if action.kind == "ax_press" else None
+        clickable = elem is not None and elem.frame.width > 0 and elem.frame.height > 0
+        if action.kind == "ax_press" and clickable and "AXPress" not in elem.actions:
+            await self._dispatch_action(Action(kind="click", x=elem.frame.center_x, y=elem.frame.center_y), expect=expect)
+            label = (elem.display_label or "").replace("\n", " ").strip()
+            return f'click(#{elem.id} "{label[:40]}")' if label else f"click(#{elem.id})"
+        try:
+            await self._dispatch_action(action, expect=expect)
+            return _describe_action(action, ax_snapshot)
+        except FreefallRPCError as exc:
+            if exc.code == "AX_FAILED" and action.kind == "ax_press" and clickable:
+                await self.client.click(elem.frame.center_x, elem.frame.center_y, **_expect_kwargs(expect))
+                return f"click-fallback(#{elem.id})"
+            raise
 
     async def _restore_target_app(self, expect: dict[str, Any]) -> None:
         """Reactivate the approved app after a terminal confirmation took focus.

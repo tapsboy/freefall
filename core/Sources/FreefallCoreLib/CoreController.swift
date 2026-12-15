@@ -11,6 +11,8 @@ public final class CoreController: @unchecked Sendable {
     public let capture: CaptureManager
     public let accessibility: AccessibilityInspector
     public let input: InputController
+    /// Native identities of reviewed targets (Phase III-B). Never encoded.
+    let targetBindings = TargetBindings()
     @MainActor public let overlay: OverlayController
 
     @MainActor private let voice = VoiceSession()
@@ -84,6 +86,10 @@ public final class CoreController: @unchecked Sendable {
     // MARK: - Safety Transitions
 
     private func handleSafetyTransition(_ transition: TakeoverTransition) {
+        if transition.state != .ready {
+            // No reviewed target survives Yield or Stop; a resumed task must review again.
+            targetBindings.removeAll()
+        }
         Task { @MainActor [weak self] in
             guard let self else { return }
             if transition.shouldClearAnnotations {
@@ -128,20 +134,34 @@ public final class CoreController: @unchecked Sendable {
     /// Refuses an approved action whose target changed after review. Runs immediately before
     /// input is injected. Requests without `expect` are unaffected. Safety state is checked
     /// first so Yield and Stop keep their own error codes.
-    private func verifyExpectedTarget(_ params: [String: JSONValue]) throws {
+    ///
+    /// `start` / `end` are the actual pointer injection points; the element under each must be
+    /// the bound element (and drop target).
+    private func verifyExpectedTarget(_ params: [String: JSONValue], start: CGPoint? = nil, end: CGPoint? = nil) throws {
         guard let raw = params["expect"] else { return }
         guard input.safetyState == .ready else {
             let code = input.safetyState == .yielded ? RPCErrorCode.yielded : RPCErrorCode.stopped
             throw RPCError(code: code, message: "Cannot act while safety state is \(input.safetyState.rawValue).")
         }
         let expectation = try TargetGuard.decode(raw)
+        guard let token = expectation.target.token,
+              let bound = targetBindings.identity(token: token, query: expectation.query) else {
+            throw RPCError(code: RPCErrorCode.targetUnverified, message: "The approval is not bound to a live target.")
+        }
         let observed: TargetObservation
+        let now: NativeIdentity
         do {
-            observed = try accessibility.observeTarget(expectation.query)
+            (observed, now) = try accessibility.observeTarget(expectation.query)
         } catch let error as RPCError {
             throw RPCError(code: RPCErrorCode.targetUnverified, message: error.message)
         }
-        if let reason = TargetGuard.mismatch(expected: expectation.target, observed: observed) {
+        if let reason = TargetGuard.mismatch(expected: expectation.target, observed: observed)
+            ?? TargetGuard.nativeMismatch(bound: bound, now: now, query: expectation.query)
+            ?? TargetGuard.injectionMismatch(
+                bound: bound,
+                start: start.map { accessibility.nativeHit(x: $0.x, y: $0.y) },
+                end: end.map { accessibility.nativeHit(x: $0.x, y: $0.y) }
+            ) {
             throw RPCError(code: RPCErrorCode.targetChanged, message: reason)
         }
     }
@@ -282,9 +302,20 @@ public final class CoreController: @unchecked Sendable {
                 }
 
             case "ax.target":
-                let query = TargetQuery(x: params.double("x"), y: params.double("y"), id: params.int("id"))
-                let observed = try accessibility.observeTarget(query)
-                return .success(id: request.id, result: try JSONValue.fromEncodable(observed))
+                let query = TargetQuery(
+                    x: params.double("x"), y: params.double("y"), id: params.int("id"),
+                    toX: params.double("toX"), toY: params.double("toY"),
+                    pointer: params.bool("pointer"), keyboard: params.bool("keyboard")
+                )
+                let (observed, identity) = try accessibility.observeTarget(query)
+                guard params.bool("bind") == true else {
+                    return .success(id: request.id, result: try JSONValue.fromEncodable(observed))
+                }
+                if let refusal = TargetGuard.bindingRefusal(query: query, identity: identity) {
+                    throw RPCError(code: RPCErrorCode.targetUnverified, message: refusal)
+                }
+                let token = targetBindings.bind(query: query, identity: identity)
+                return .success(id: request.id, result: try JSONValue.fromEncodable(observed.withToken(token)))
 
             case "ax.press":
                 try verifyExpectedTarget(params)
@@ -343,13 +374,14 @@ public final class CoreController: @unchecked Sendable {
                 let clicks = params.int("clicks") ?? 1
                 let modifiers = params.stringArray("modifiers") ?? []
                 let showReticle = params.bool("showReticle") ?? true
-                try verifyExpectedTarget(params)
 
                 if showReticle {
                     await MainActor.run {
                         overlay.flashReticle(x: x, y: y)
                     }
                 }
+                // Last check after the reticle await, immediately before injection.
+                try verifyExpectedTarget(params, start: CGPoint(x: x, y: y))
                 try input.click(x: x, y: y, button: button, clicks: clicks, modifiers: modifiers)
                 return .success(id: request.id, result: .object([
                     "x": .double(x),
@@ -369,7 +401,7 @@ public final class CoreController: @unchecked Sendable {
                 let durationMs = params.int("durationMs") ?? 250
                 let buttonStr = params.string("button") ?? "left"
                 let button = MouseButtonKind(rawValue: buttonStr.lowercased()) ?? .left
-                try verifyExpectedTarget(params)
+                try verifyExpectedTarget(params, start: CGPoint(x: fx, y: fy), end: CGPoint(x: tx, y: ty))
                 try input.drag(fromX: fx, fromY: fy, toX: tx, toY: ty, durationMs: durationMs, button: button)
                 return .success(id: request.id, result: .object(["ok": .bool(true)]))
 
@@ -378,7 +410,14 @@ public final class CoreController: @unchecked Sendable {
                 let y = params.double("y")
                 let dx = params.int("deltaX") ?? 0
                 let dy = params.int("deltaY") ?? 0
-                try verifyExpectedTarget(params)
+                if params["expect"] != nil {
+                    // Scrolling lands under the pointer when no point is given.
+                    let point = x.flatMap { x in y.map { CGPoint(x: x, y: $0) } } ?? AccessibilityInspector.pointerLocation()
+                    guard let point else {
+                        throw RPCError(code: RPCErrorCode.targetUnverified, message: "The pointer location is unknown.")
+                    }
+                    try verifyExpectedTarget(params, start: point)
+                }
                 try input.scroll(x: x, y: y, deltaX: dx, deltaY: dy)
                 return .success(id: request.id, result: .object(["deltaX": .int(dx), "deltaY": .int(dy)]))
 
