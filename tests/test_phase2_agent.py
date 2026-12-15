@@ -428,6 +428,24 @@ async def test_live_core_coach_draws_annotations_with_zero_clicks(monkeypatch: p
             final_h = await client.health()
             assert final_h.overlay_mode == "idle"
             assert final_h.annotation_count == 0
+
+            # With --no-wait (on_coach_wait=None, follow=False), TTL annotations stay visible after coach() returns
+            brain_nowait = MockBrain(
+                [
+                    {
+                        "explanation": "Click Save.",
+                        "annotations": [{"type": "circle", "x": 140, "y": 215, "element_id": 1}],
+                        "done": True,
+                    }
+                ]
+            )
+            agent_nowait = FreefallAgent(client, brain_nowait, AgentConfig(max_steps=3), on_coach_wait=None)
+            res_nowait = await agent_nowait.coach("Where is Save?")
+            assert res_nowait.status == "completed"
+            nowait_h = await client.health()
+            assert nowait_h.overlay_mode == "idle"
+            assert nowait_h.annotation_count == 1
+            await client.clear_annotations()
         finally:
             await client.shutdown()
 

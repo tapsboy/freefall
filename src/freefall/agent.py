@@ -115,9 +115,17 @@ class FreefallAgent:
         )
 
         watcher = asyncio.create_task(self._watch_safety_events(), name="freefall-agent-safety")
+        keep_coach_annotations = False
         try:
             if mode == "coach":
-                return await self._run_coach_loop(goal)
+                result = await self._run_coach_loop(goal)
+                keep_coach_annotations = (
+                    not self.config.follow
+                    and self.on_coach_wait is None
+                    and not self._stop_event.is_set()
+                    and self._safety_state != "stopped"
+                )
+                return result
             return await self._run_autonomous_loop(goal)
         finally:
             watcher.cancel()
@@ -126,7 +134,8 @@ class FreefallAgent:
             except asyncio.CancelledError:
                 pass
             try:
-                await self.client.clear_annotations()
+                if not keep_coach_annotations:
+                    await self.client.clear_annotations()
                 await self.client.set_overlay_mode("idle")
             except (FreefallError, OSError):
                 pass
