@@ -49,26 +49,32 @@ flowchart TB
         AX["Accessibility.swift<br/>Pruned AXUIElement tree<br/>Electron a11y + AXPress"]
         HUD["Overlay.swift<br/>Click-through NSWindow<br/>Edge glow + annotations"]
         Input["Input.swift<br/>Tagged CGEvent (0x46524545)<br/>CGEventTap: Yield / 2x Esc"]
-        Audio["VoiceAudio.swift<br/>Microphone + player"] <--> IPC
-        IPC["Server.swift<br/>Unix Domain Socket (JSON-RPC)"]
+        Audio["VoiceAudio.swift<br/>Microphone + interruptible player"]
+        Approval["VoiceApproval.swift<br/>Physical two-Shift HUD approval"]
+        IPC["Server.swift + CoreController.swift<br/>Unix Domain Socket (JSON-RPC)"]
 
         SC --> IPC
         AX --> IPC
         HUD <--> IPC
         Input <--> IPC
+        Audio <--> IPC
+        Approval <--> IPC
+        Input -->|"Untagged Shift events"| Approval
+        Approval --> HUD
     end
 
     subgraph Py["freefall (Python Orchestrator)"]
         Client["client.py<br/>Async UDS Client"]
-        Loop["agent.py<br/>Perceive · Plan · Act · Annotate"]
-        Brain["brain/<br/>Swappable Open-Weight Model<br/>(mlx-vlm / Qwen3-Omni)"]
-        Guard["Guardrails<br/>AX + Model risk check<br/>Destructive action gate"]
-        Voice["voice.py (Phase 3)<br/>Isolated Voice Worker<br/>VAD + ASR + TTS / Barge-in"]
+        Loop["agent.py + fastpath.py<br/>Perceive · Plan · Act · Annotate"]
+        Brain["brain/<br/>Swappable open-weight VLM via mlx-vlm<br/>(Qwen3-VL / Qwen4 / UI-TARS · MockBrain)"]
+        Guard["guardrails.py<br/>AX + model risk + terminal checks<br/>Destructive action gate"]
+        Voice["voice.py (Phase 3 preview)<br/>CPU Silero VAD + Whisper + Kokoro<br/>Coach / confirmed control / barge-in"]
 
         Client <--> Loop
         Loop <--> Brain
         Loop <--> Guard
-        Loop <--> Voice
+        Voice --> Loop
+        Voice <--> Client
     end
 
     Apps -->|"Live frames"| SC
@@ -88,18 +94,21 @@ flowchart TB
 
 ---
 
-## Planned Repository Layout
+## Repository Layout
 
 ```text
 freefall/
 ├── README.md
 ├── AGENTS.md
+├── LICENSE, SECURITY.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md
+├── .github/                         # Issue and pull request templates
 ├── assets/
 │   └── logo.png                     # Brand icon (transparent macOS squircle)
 ├── pyproject.toml                   # Python project & dependencies (uv, Python 3.12+)
 ├── .python-version                  # Pinned Python 3.12
 ├── core/                            # Native Swift Package (freefall-core)
 │   ├── Package.swift
+│   ├── VoiceInfo.plist              # Embedded Info.plist (microphone usage description)
 │   ├── Sources/
 │   │   ├── FreefallCoreLib/
 │   │   │   ├── Protocol.swift       # Sendable JSONValue & NDJSON JSON-RPC types
@@ -130,11 +139,16 @@ freefall/
 │   ├── guardrails.py                # 3-layer destructive checks (model risk + AX + terminal)
 │   ├── fastpath.py                  # Zero-VLM deterministic fast-path (open/scroll/type/press)
 │   ├── agent.py                     # Perceive -> Plan/Batch -> Guardrail -> Act/Annotate loop
-│   ├── cli.py                       # CLI: doctor, daemon, inspect, annotate, act, safety, coach, run
-│   └── voice.py                     # (Phase 3) Isolated voice pipeline + barge-in
+│   ├── cli.py                       # CLI: doctor, daemon, inspect, annotate, act, safety, coach, run, voice
+│   └── voice.py                     # (Phase 3 preview) VAD + Whisper + coach/control + Kokoro, barge-in
+├── benchmarks/
+│   ├── README.md                    # Recorded voice measurements and limitations
+│   ├── voice.py                     # Synthetic Whisper/Kokoro timing and accuracy (no devices)
+│   └── interrupt.py                 # Device interruption timing with synthetic speech
 └── tests/
     ├── test_client_and_cli.py       # Python unit + live UDS integration + CLI tests
-    └── test_phase2_agent.py         # Brain, guardrails, fast-path, and agent integration tests
+    ├── test_phase2_agent.py         # Brain, guardrails, fast-path, and agent integration tests
+    └── test_voice.py                # Voice routing, approval, barge-in and offline speech tests
 ```
 
 ---
@@ -158,7 +172,7 @@ uv run freefall coach "Walk me through these settings" --follow --profile smart
 # 5. Autonomous Mode: open-weights local desktop control
 uv run freefall run "open Notes"                          # zero-VLM fast-path
 uv run freefall run "open Notes and write a grocery list" # default fast profile (Qwen3-VL-2B)
-uv run freefall run "organize my open tabs" --profile smart # Qwen4-35B-A3B-4bit (48GB+ Macs)
+uv run freefall run "organize my open tabs" --profile smart # Qwen4-35B-A3B-4bit (~32 GB download; memory unmeasured)
 uv run freefall run "check downloads" --model mlx-community/UI-TARS-1.5-7B-4bit
 
 # 6. Low-level primitives & safety verification
@@ -304,6 +318,7 @@ Every phase is scoped to leave `freefall` as a working, demoable tool:
 * **Hardware requirement.** An Apple Silicon Mac for the local MLX model path. Optional voice needs a microphone and an audio output device. The default speech weights take about 410 MiB of disk space in addition to the vision weights and dependencies. See [voice setup](#try-voice-coaching-phase-3-preview).
 * **Current hardware target.** M5 Pro and higher-end Apple Silicon Macs. The development and test baseline is an M5 Pro with 48 GB unified memory. Minimum unified memory and vision model storage by profile still need verification.
 * **OS and toolchain.** The Swift package declares macOS 14 as its deployment target and Swift tools 6.0. The end-to-end development environment is macOS 27 with Swift 6.4 and Python 3.12 managed by `uv`. The package deployment target alone does not establish compatibility for the full model and voice stack.
+* **`smart` profile check (2026-12-15).** `mlx-community/Qwen4-35B-A3B-4bit` exists on Hugging Face as an `image-text-to-text` MLX conversion (`qwen4_moe`, 4-bit, about 32 GB of weights, text and image input only). The locked `mlx-vlm` 0.8.4 maps `qwen4_moe` to a vision-language model and parses its `config.json`, and the chat template accepts `enable_thinking`. Weights have not been loaded or timed, so peak memory, latency and plan quality remain unverified. Older `mlx-vlm` releases allowed by `pyproject.toml` (`>=0.3.0`) may not recognize `qwen4_moe`; use `uv sync` with the lockfile.
 * **macOS permissions.** Screen Recording and Accessibility for desktop observation and control, plus Microphone for optional voice.
 
 ---
