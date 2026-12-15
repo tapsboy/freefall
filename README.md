@@ -1,6 +1,12 @@
-# freefall
+<p align="center">
+  <img src="assets/logo.png" alt="freefall logo" width="120" />
+</p>
 
-**A local-first, open-weights real-time desktop agent for macOS (Apple Silicon), inspired by OpenAI Skydive.**
+<h1 align="center">freefall</h1>
+
+<p align="center">
+  <strong>A local-first, open-weights real-time desktop agent for macOS (Apple Silicon), inspired by OpenAI Skydive.</strong>
+</p>
 
 > **Project Status:** Phase 1 complete (`freefall-core` Swift sidecar + Python UDS client & CLI built and verified). Next up: Phase 2 (Open-Weights Vision Agent — `coach` & `run` modes). Docs and diagrams evolve as each phase ships.
 
@@ -84,6 +90,8 @@ flowchart TB
 freefall/
 ├── README.md
 ├── AGENTS.md
+├── assets/
+│   └── logo.png                     # Brand icon (transparent macOS squircle)
 ├── pyproject.toml                   # Python project & dependencies (uv, Python 3.12+)
 ├── .python-version                  # Pinned Python 3.12
 ├── core/                            # Native Swift Package (freefall-core)
@@ -160,6 +168,8 @@ Every phase is scoped to leave `freefall` as a working, demoable tool:
   * Isolated voice worker (keeping audio off the MLX GPU stream) with sub-200ms barge-in, plus evaluation of native omni models (e.g., `Qwen3-Omni-30B-A3B`) vs. decoupled `VAD + Whisper + Kokoro`.
 * [ ] **Phase 4 — Open-Source Polish & Benchmarks**
   * Permission setup & local code-signing guide, privacy app-exclusion presets, model benchmarks on Apple Silicon, and recorded demos.
+* [ ] **Phase 5 — Landing Page**
+  * Open-source project landing page showcasing live demos, architecture, benchmarks, and quickstart.
 
 ---
 
