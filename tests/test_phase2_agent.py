@@ -232,6 +232,48 @@ def test_prompts_have_no_fake_examples_and_add_parse_error_hint() -> None:
     _, user_prompt = build_messages(obs)
     assert "truncated/invalid JSON" in user_prompt
 
+    # Prompt formatting uses id=<n> (no #1 prefix) and single Frontmost App header
+    ax = _sample_ax()
+    obs_ax = Observation(goal="click Save", mode="run", frame=_sample_frame(), ax_snapshot=ax)
+    _, ax_user_prompt = build_messages(obs_ax)
+    assert 'id=1 Button "Save"' in ax_user_prompt
+    assert '#1 Button "Save"' not in ax_user_prompt
+    assert ax_user_prompt.count("Frontmost App:") == 1
+
+
+def test_parse_plan_turn_json_repair_and_annotation_validation() -> None:
+    geom = _sample_geometry()
+    ax = _sample_ax()
+
+    # Repair unquoted #id AND missing outer closing brace without falling back to inner object
+    glitched = '{"actions": [{"type": "ax_press", "element_id": #1}]'
+    repaired_turn = parse_plan_turn(glitched, geometry=geom, ax_snapshot=ax, mode="run")
+    assert repaired_turn.parse_error is False
+    assert len(repaired_turn.actions) == 1
+    assert repaired_turn.actions[0].kind == "ax_press"
+    assert repaired_turn.actions[0].element_id == 1
+
+    # String "#1" element_id in coach mode snaps to AX element #1
+    coach_hash_turn = parse_plan_turn(
+        '{"annotations": [{"type": "circle", "x": 10, "y": 10, "element_id": "#1", "text": "Save"}], "done": false}',
+        geometry=geom,
+        ax_snapshot=ax,
+        mode="coach",
+    )
+    assert coach_hash_turn.parse_error is False
+    assert len(coach_hash_turn.annotations) == 1
+    assert coach_hash_turn.annotations[0].element_id == 1
+
+    # Coordinate-less annotations without valid element_id are dropped cleanly
+    empty_ann_turn = parse_plan_turn(
+        '{"annotations": [{"type": "label", "text": "No Coords"}, {"type": "circle", "text": "No Coords"}, {"type": "highlight", "x": 10, "y": 20}, {"type": "arrow", "from_x": 10, "from_y": 20}], "done": false}',
+        geometry=geom,
+        ax_snapshot=ax,
+        mode="coach",
+    )
+    assert empty_ann_turn.parse_error is False
+    assert empty_ann_turn.annotations == ()
+
 
 # ----------------------------------------------------------------------
 # 3. Coach Annotation AX Snapping
@@ -390,7 +432,7 @@ async def test_leading_open_app_prefix_executes_before_vlm(monkeypatch: pytest.M
     assert len(dispatched) == 1
     assert dispatched[0].kind == "open_app" and dispatched[0].app == "Notes"
     assert len(brain.observations) == 1
-    assert brain.observations[0].goal == "write a quick hello"
+    assert brain.observations[0].goal == "write a quick hello (in Notes)"
     assert brain.observations[0].history[0].outcome == "fast_path"
 
 
@@ -689,3 +731,101 @@ async def test_wait_for_enter_or_stop_returns_immediately_on_stop() -> None:
     result = await asyncio.wait_for(_wait_for_enter_or_stop("", stop_event), timeout=0.3)
     await fire_task
     assert result is None
+
+
+async def test_consecutive_parse_errors_abort_cleanly() -> None:
+    class _StubClient:
+        async def configure_capture(self, **kwargs: Any) -> dict[str, Any]:
+            return {}
+
+        async def resume(self) -> dict[str, Any]:
+            return {"state": "ready", "eventTapActive": False}
+
+        async def set_overlay_mode(self, mode: str, *, message: str | None = None) -> None:
+            pass
+
+        async def clear_annotations(self) -> None:
+            pass
+
+        async def snapshot(self, *, include_image: bool = True) -> CapturedFrame:
+            return _sample_frame(dhash="1111111111111111")
+
+        async def ax_snapshot(self, **kwargs: Any) -> AXSnapshot:
+            return _sample_ax()
+
+        async def events(self):
+            if False:
+                yield None
+
+    brain = MockBrain([PlanTurn(explanation="bad", parse_error=True, raw_text="broken") for _ in range(10)])
+    agent = FreefallAgent(
+        _StubClient(),  # type: ignore[arg-type]
+        brain,
+        AgentConfig(max_steps=10, max_consecutive_parse_errors=3, settle_delay_s=0.0, enable_fast_path=False),
+    )
+    res = await agent.run("do something")
+    assert res.status == "stopped"
+    assert res.steps == 3
+    assert "3 consecutive invalid model outputs" in res.summary
+
+
+async def test_coach_follow_captures_baseline_after_notify_step() -> None:
+    class _FollowStubClient:
+        def __init__(self) -> None:
+            self.current_dhash = "0000000000000000"
+            self.poll_count = 0
+
+        async def configure_capture(self, **kwargs: Any) -> dict[str, Any]:
+            return {}
+
+        async def resume(self) -> dict[str, Any]:
+            return {"state": "ready", "eventTapActive": False}
+
+        async def set_overlay_mode(self, mode: str, *, message: str | None = None) -> None:
+            pass
+
+        async def clear_annotations(self) -> None:
+            pass
+
+        async def annotate(self, *args: Any, **kwargs: Any) -> str:
+            return "ann-1"
+
+        async def snapshot(self, *, include_image: bool = True) -> CapturedFrame:
+            if not include_image:
+                self.poll_count += 1
+                # On the 4th metadata probe (1 baseline + 3 polls), simulate a real post-log screen change
+                if self.poll_count >= 4:
+                    self.current_dhash = "ffffffffffffffff"
+            return _sample_frame(dhash=self.current_dhash)
+
+        async def ax_snapshot(self, **kwargs: Any) -> AXSnapshot:
+            return _sample_ax()
+
+        async def events(self):
+            if False:
+                yield None
+
+    client = _FollowStubClient()
+
+    async def _on_step(step: int, _turn: PlanTurn, _labels: tuple[str, ...]) -> None:
+        # Simulate terminal output shifting dHash during Step 1 logging (64-bit flip vs 0000...)
+        if step == 1:
+            client.current_dhash = "0f0f0f0f0f0f0f0f"
+
+    brain = MockBrain(
+        [
+            PlanTurn(explanation="Step 1", annotations=(AnnotationSpec(kind="circle", x=100, y=100),), done=False),
+            PlanTurn(explanation="Step 2", annotations=(AnnotationSpec(kind="circle", x=200, y=200),), done=True),
+        ]
+    )
+    agent = FreefallAgent(
+        client,  # type: ignore[arg-type]
+        brain,
+        AgentConfig(max_steps=5, follow=True, follow_settle_s=0.0, follow_poll_s=0.01, follow_dhash_threshold=6),
+        on_step=_on_step,
+    )
+    res = await agent.coach("How do I create a note?")
+    assert res.status == "completed"
+    assert res.steps == 2
+    # Must have waited through baseline + 2 unchanged polls before triggering Step 2 on the 4th probe
+    assert client.poll_count == 4

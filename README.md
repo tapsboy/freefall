@@ -104,6 +104,7 @@ freefall/
 │   │   │   ├── TakeoverStateMachine.swift # Pure Yield / Double-Esc Stop state machine
 │   │   │   ├── Capture.swift        # ScreenCaptureKit snapshots + SCStream + HUD/app exclusion
 │   │   │   ├── Accessibility.swift  # Pruned AXUIElement tree + Electron a11y + AXPress
+│   │   │   ├── AppLauncher.swift    # Native NSWorkspace + AX window raise/unminimize (app.open)
 │   │   │   ├── Input.swift          # Tagged CGEvent injector (0x46524545) + CGEventTap
 │   │   │   ├── Overlay.swift        # Transparent click-through NSWindow HUD & annotations
 │   │   │   ├── Server.swift         # Dependency-free Unix Domain Socket JSON-RPC server

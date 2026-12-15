@@ -50,7 +50,9 @@ class AgentConfig:
     settle_delay_s: float = 0.35
     follow: bool = False
     follow_poll_s: float = 0.75
-    follow_dhash_threshold: int = 2
+    follow_settle_s: float = 0.45
+    follow_dhash_threshold: int = 6
+    max_consecutive_parse_errors: int = 3
     auto_approve: bool = False
     enable_fast_path: bool = True
     excluded_bundle_ids: tuple[str, ...] = ()
@@ -267,6 +269,7 @@ class FreefallAgent:
         await self.client.set_overlay_mode("coaching", message="freefall · Coach Mode · Esc×2 to clear")
         history: list[StepRecord] = []
         last_dhash: str | None = None
+        consecutive_parse_errors = 0
 
         for step in range(1, self.config.max_steps + 1):
             if self._stop_event.is_set() or self._safety_state == "stopped":
@@ -323,6 +326,19 @@ class FreefallAgent:
                 )
             )
 
+            consecutive_parse_errors = consecutive_parse_errors + 1 if turn.parse_error else 0
+            if consecutive_parse_errors >= self.config.max_consecutive_parse_errors:
+                return AgentResult(
+                    status="stopped",
+                    mode="coach",
+                    steps=len(history),
+                    summary=(
+                        f"Aborted after {consecutive_parse_errors} consecutive invalid model outputs. "
+                        "Try --profile balanced."
+                    ),
+                    history=tuple(history),
+                )
+
             if turn.done:
                 if not self.config.follow and self.on_coach_wait is not None:
                     await self.on_coach_wait(turn, self._stop_event)
@@ -345,10 +361,26 @@ class FreefallAgent:
                     history=tuple(history),
                 )
 
-            # In --follow mode, wait until screen dHash changes significantly or user stops.
+            # In --follow mode, print status first, settle briefly so terminal logs don't self-trigger,
+            # then capture a fresh post-log baseline dHash before polling for user actions.
             await self._notify_status(
                 "Watching for screen changes — switch apps or click (Esc×2 / Ctrl+C to stop)..."
             )
+            if self.config.follow_settle_s > 0:
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=self.config.follow_settle_s)
+                    break
+                except asyncio.TimeoutError:
+                    pass
+            if self._stop_event.is_set() or self._safety_state == "stopped":
+                break
+
+            try:
+                baseline_probe = await asyncio.wait_for(self.client.snapshot(include_image=False), timeout=4.0)
+                baseline_dhash: str | None = baseline_probe.dhash
+            except (asyncio.TimeoutError, FreefallError):
+                baseline_dhash = last_dhash
+
             while not self._stop_event.is_set() and self._safety_state != "stopped":
                 try:
                     await asyncio.wait_for(self._stop_event.wait(), timeout=self.config.follow_poll_s)
@@ -361,7 +393,7 @@ class FreefallAgent:
                     probe = await asyncio.wait_for(self.client.snapshot(include_image=False), timeout=4.0)
                 except (asyncio.TimeoutError, FreefallError):
                     continue
-                if last_dhash is not None and dhash_hamming_distance(last_dhash, probe.dhash) >= self.config.follow_dhash_threshold:
+                if baseline_dhash is not None and dhash_hamming_distance(baseline_dhash, probe.dhash) >= self.config.follow_dhash_threshold:
                     break
 
         return AgentResult(
@@ -415,12 +447,17 @@ class FreefallAgent:
                             outcome="fast_path",
                         )
                     )
-                    effective_goal = remaining_goal
+                    effective_goal = (
+                        remaining_goal
+                        if app_name.lower() in remaining_goal.lower()
+                        else f"{remaining_goal} (in {app_name})"
+                    )
                     start_step = 2
 
         last_dhash: str | None = None
         last_action_key: tuple[Any, ...] | None = None
         stall_count = 0
+        consecutive_parse_errors = 0
 
         for step in range(start_step, self.config.max_steps + 1):
             if self._stop_event.is_set() or self._safety_state == "stopped":
@@ -588,6 +625,19 @@ class FreefallAgent:
                 )
             )
 
+            consecutive_parse_errors = consecutive_parse_errors + 1 if turn.parse_error else 0
+            if consecutive_parse_errors >= self.config.max_consecutive_parse_errors:
+                return AgentResult(
+                    status="stopped",
+                    mode="run",
+                    steps=len(history),
+                    summary=(
+                        f"Aborted after {consecutive_parse_errors} consecutive invalid model outputs. "
+                        "Try --profile balanced or --trace-dir to inspect."
+                    ),
+                    history=tuple(history),
+                )
+
             if turn.done and batch_outcome == "ok":
                 return AgentResult(
                     status="completed",
@@ -607,17 +657,10 @@ class FreefallAgent:
 
     async def _execute_fast_path(self, fp: Any, history: list[StepRecord]) -> AgentResult:
         if fp.shell_open_app:
-            proc = await asyncio.create_subprocess_exec(
-                "open",
-                "-a",
-                fp.shell_open_app,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            _, stderr = await proc.communicate()
-            if proc.returncode != 0:
-                msg = stderr.decode("utf-8", errors="replace").strip() or f"Failed to open {fp.shell_open_app}"
-                return AgentResult(status="stopped", mode="run", steps=1, summary=msg)
+            try:
+                await self._dispatch_action(Action(kind="open_app", app=fp.shell_open_app))
+            except FreefallRPCError as exc:
+                return AgentResult(status="stopped", mode="run", steps=1, summary=exc.message)
             turn = PlanTurn(explanation=fp.explanation, done=True, summary=f"Opened {fp.shell_open_app}.")
             await self._notify_step(1, turn, (f"open({fp.shell_open_app})",))
             return AgentResult(
@@ -698,22 +741,34 @@ class FreefallAgent:
             return False
         return await self.on_confirm(action, decision)
 
+    async def _open_application(self, app_name: str) -> None:
+        if hasattr(self.client, "open_app"):
+            try:
+                await self.client.open_app(app_name)
+                await asyncio.sleep(0.25)
+                return
+            except FreefallRPCError as exc:
+                if exc.code != "UNKNOWN_METHOD":
+                    raise
+
+        proc = await asyncio.create_subprocess_exec(
+            "open",
+            "-a",
+            app_name,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await proc.communicate()
+        if proc.returncode != 0:
+            msg = stderr.decode("utf-8", errors="replace").strip() or f"Failed to open {app_name}"
+            raise FreefallRPCError("INPUT_FAILED", msg)
+        await asyncio.sleep(0.6)
+
     async def _dispatch_action(self, action: Action) -> None:
         if action.kind == "open_app":
             if not action.app:
                 raise FreefallRPCError("INVALID_PARAMS", "open_app requires app name.")
-            proc = await asyncio.create_subprocess_exec(
-                "open",
-                "-a",
-                action.app,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            _, stderr = await proc.communicate()
-            if proc.returncode != 0:
-                msg = stderr.decode("utf-8", errors="replace").strip() or f"Failed to open {action.app}"
-                raise FreefallRPCError("INPUT_FAILED", msg)
-            await asyncio.sleep(0.6)
+            await self._open_application(action.app)
             return
         if action.kind == "click":
             if action.x is None or action.y is None:

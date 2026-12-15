@@ -326,6 +326,41 @@ _ALLOWED_ACTIONS = frozenset(
 _ALLOWED_ANNOTATIONS = frozenset({"circle", "highlight", "arrow", "label", "reticle"})
 
 
+_PLAN_KEYS = frozenset({"actions", "annotations", "done", "explanation", "summary"})
+
+
+def _repair_json_candidate(raw: str) -> str:
+    """Repairs common lightweight VLM JSON glitches (`#1` unquoted ints, trailing commas, unclosed brackets)."""
+    text = re.sub(r":\s*#(\d+)\b", r": \1", raw)
+    text = re.sub(r",\s*([}\]])", r"\1", text)
+
+    stack: list[str] = []
+    in_str = False
+    escaped = False
+    for ch in text:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_str:
+            escaped = True
+            continue
+        if ch == '"':
+            in_str = not in_str
+            continue
+        if not in_str:
+            if ch == "{":
+                stack.append("}")
+            elif ch == "[":
+                stack.append("]")
+            elif ch in ("}", "]"):
+                if stack and stack[-1] == ch:
+                    stack.pop()
+
+    if not in_str and 1 <= len(stack) <= 4:
+        text = text + "".join(reversed(stack))
+    return text
+
+
 def _extract_json_dict(text: str) -> dict[str, Any] | None:
     cleaned = _THINK_BLOCK_RE.sub("", text).strip()
     if not cleaned:
@@ -343,8 +378,30 @@ def _extract_json_dict(text: str) -> dict[str, Any] | None:
         except json.JSONDecodeError:
             pass
 
-    # Fallback: scan for first balanced JSON object `{ ... }`.
-    start = cleaned.find("{")
+    for candidate in candidates:
+        repaired = _repair_json_candidate(candidate)
+        if repaired != candidate:
+            try:
+                obj = json.loads(repaired)
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError:
+                pass
+
+    first_brace = cleaned.find("{")
+    if first_brace != -1:
+        tail = cleaned[first_brace:]
+        repaired_tail = _repair_json_candidate(tail)
+        try:
+            obj = json.loads(repaired_tail)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+
+    # Fallback: scan for embedded balanced JSON objects `{ ... }`, preferring plan dicts.
+    found_dicts: list[dict[str, Any]] = []
+    start = first_brace
     while start != -1:
         depth = 0
         in_str = False
@@ -367,15 +424,20 @@ def _extract_json_dict(text: str) -> dict[str, Any] | None:
                     depth -= 1
                     if depth == 0:
                         snippet = cleaned[start : idx + 1]
-                        try:
-                            obj = json.loads(snippet)
-                            if isinstance(obj, dict):
-                                return obj
-                        except json.JSONDecodeError:
-                            break
+                        for attempt in (snippet, _repair_json_candidate(snippet)):
+                            try:
+                                obj = json.loads(attempt)
+                                if isinstance(obj, dict):
+                                    found_dicts.append(obj)
+                                    if _PLAN_KEYS.intersection(obj.keys()):
+                                        return obj
+                                    break
+                            except json.JSONDecodeError:
+                                pass
+                        break
         start = cleaned.find("{", start + 1)
 
-    return None
+    return found_dicts[0] if found_dicts else None
 
 
 def _as_float(val: Any) -> float | None:
@@ -390,6 +452,10 @@ def _as_float(val: Any) -> float | None:
 def _as_int(val: Any) -> int | None:
     if val is None or isinstance(val, bool):
         return None
+    if isinstance(val, str):
+        val = val.strip().lstrip("#")
+        if not val:
+            return None
     try:
         return int(round(float(val)))
     except (TypeError, ValueError):
@@ -498,11 +564,8 @@ def _parse_annotation(
         return None
 
     elem_id = _as_int(item.get("element_id") if "element_id" in item else item.get("id"))
-    if raw_kind == "ax_press":
-        if elem_id is None:
-            return None
-        if ax_snapshot is not None and _find_ax_element(ax_snapshot, elem_id) is None:
-            return None
+    if elem_id is not None and ax_snapshot is not None and _find_ax_element(ax_snapshot, elem_id) is None:
+        elem_id = None
 
     x, y = _convert_point(_as_float(item.get("x")), _as_float(item.get("y")), geom, coord_space)
     w, h = _convert_size(_as_float(item.get("width")), _as_float(item.get("height")), geom, coord_space)
@@ -519,7 +582,20 @@ def _parse_annotation(
 
     radius = _as_float(item.get("radius"))
     if radius is not None and coord_space == "norm1000":
-        radius = max(14.0, (radius / 1000.0) * min(geom.width, geom.height))
+        radius = min(max((radius / 1000.0) * min(geom.width, geom.height), 24.0), 80.0)
+
+    text_val = str(item["text"]).strip() if item.get("text") else None
+    if not text_val:
+        text_val = None
+
+    if raw_kind in ("circle", "reticle") and (x is None or y is None):
+        return None
+    if raw_kind == "label" and (x is None or y is None or not text_val):
+        return None
+    if raw_kind == "highlight" and (x is None or y is None or w is None or h is None):
+        return None
+    if raw_kind == "arrow" and (fx is None or fy is None or tx is None or ty is None):
+        return None
 
     ttl_ms = _as_int(item.get("ttl_ms") or item.get("ttlMs"))
     return AnnotationSpec(
@@ -533,7 +609,7 @@ def _parse_annotation(
         from_y=fy,
         to_x=tx,
         to_y=ty,
-        text=str(item["text"]) if item.get("text") else None,
+        text=text_val,
         color=str(item["color"]) if item.get("color") else None,
         ttl_ms=ttl_ms,
         element_id=elem_id,

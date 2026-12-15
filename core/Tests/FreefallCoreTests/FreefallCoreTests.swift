@@ -336,4 +336,16 @@ struct UDSIntegrationTests {
         }
         #expect(!FileManager.default.fileExists(atPath: sockPath))
     }
+
+    @Test("AppLauncher resolves system app bundles and ignores unknown apps")
+    func appLauncherResolvesBundles() {
+        let notesURL = AppLauncher.resolveApplicationURL(named: "Notes")
+        #expect(notesURL?.lastPathComponent == "Notes.app")
+
+        let finderURL = AppLauncher.resolveApplicationURL(named: "Finder")
+        #expect(finderURL?.lastPathComponent == "Finder.app")
+
+        let unknownURL = AppLauncher.resolveApplicationURL(named: "DefinitelyNonexistentFreefallTestApp")
+        #expect(unknownURL == nil)
+    }
 }

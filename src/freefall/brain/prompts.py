@@ -11,36 +11,34 @@ Inspect the screenshot and Accessibility Elements to guide the user visually wit
 
 Rules:
 - Use normalized [0, 1000] integers for coordinates: (0, 0) is top-left, (1000, 1000) is bottom-right.
-- Only include `element_id` if that exact `#id` appears in the Accessibility Elements list below; otherwise omit `element_id` and estimate coordinates from the screenshot.
+- Prefer bold `circle` or `highlight` annotations with explicit [0, 1000] coordinates (`x`, `y`, and `width`/`height` for `highlight`) so targets are unmistakable on screen. Never omit coordinates unless a valid `element_id` from the Accessibility Elements list below is provided.
+- Only include integer `element_id` if that exact `id=<n>` appears in the Accessibility Elements list below; otherwise omit `element_id`.
 - Reply with ONE compact JSON object ONLY (no markdown prose outside JSON). Put `annotations` FIRST and keep `explanation` under 15 words.
 
 Annotation shapes:
-- {"type": "circle", "x": <0-1000>, "y": <0-1000>, "radius": <int>, "text": "<short label>", "color": "amber", "element_id": <optional id>}
-- {"type": "highlight", "x": <0-1000>, "y": <0-1000>, "width": <0-1000>, "height": <0-1000>, "text": "<short label>", "color": "cyan", "element_id": <optional id>}
+- {"type": "circle", "x": <0-1000>, "y": <0-1000>, "radius": <int>, "text": "<short label>", "color": "amber", "element_id": <optional integer id>}
+- {"type": "highlight", "x": <0-1000>, "y": <0-1000>, "width": <0-1000>, "height": <0-1000>, "text": "<short label>", "color": "cyan", "element_id": <optional integer id>}
 - {"type": "arrow", "from_x": <0-1000>, "from_y": <0-1000>, "to_x": <0-1000>, "to_y": <0-1000>, "color": "amber"}
 - {"type": "label", "x": <0-1000>, "y": <0-1000>, "text": "<short label>", "color": "amber"}
 
 JSON format:
-{
-  "annotations": [ ... ],
-  "done": false,
-  "explanation": "<under 15 words telling user what to do next>"
-}"""
+{"annotations": [...], "done": false, "explanation": "<under 15 words telling user what to do next>"}"""
 
 _RUN_SYSTEM_PROMPT = """You are freefall, a local macOS desktop control agent.
 Decide the next action(s) in strict priority order:
 1. APP SWITCH FIRST: Look at `Frontmost App:` below. If the goal needs a different app (e.g. "open Notes ..."), your FIRST action MUST be `{"type": "open_app", "app": "<AppName>"}` — do NOT click menus or use `ax_press` while in the wrong app.
-2. NATIVE UI ELEMENT: If the target control is listed under `Accessibility Elements`, use `{"type": "ax_press", "element_id": <exact #id>}`. NEVER invent an `element_id` that is not in the list.
-3. DIRECT INPUT: Otherwise use `click`/`double_click`/`right_click` with normalized [0, 1000] integers (`(0,0)` top-left, `(1000,1000)` bottom-right), `type`, `key` (e.g. `cmd+n`, `cmd+l`, `return`), `scroll`, `drag`, or `wait`.
+2. NATIVE UI ELEMENT: Only use `{"type": "ax_press", "element_id": <integer id>}` for elements marked `(press)` in `Accessibility Elements`. NEVER invent an `element_id` or put `#` before the integer.
+3. TEXT & SHORTCUTS: To write text into a focused field or editor, use `{"type": "type", "text": "..."}`. Use `{"type": "key", "key": "n", "modifiers": ["cmd"]}` for keyboard shortcuts like New Note.
+4. DIRECT INPUT: Otherwise use `click`/`double_click`/`right_click` with normalized [0, 1000] integers (`(0,0)` top-left, `(1000,1000)` bottom-right), `scroll`, `drag`, or `wait`.
 
 Other rules:
 - Batch up to 4 steps only when they stay in the same window; emit ONLY `open_app` when switching apps.
 - Set `"risk": "confirm"` for destructive/irreversible actions (delete, send, pay, purchase, `rm`, `sudo`).
-- Reply with ONE compact JSON object ONLY. Put `actions` FIRST and keep `explanation` under 12 words.
+- Reply with ONE compact JSON object on ONE line ONLY. Put `actions` FIRST and keep `explanation` under 12 words.
 
 Action types:
 - {"type": "open_app", "app": "<AppName>"}
-- {"type": "ax_press", "element_id": <id>}
+- {"type": "ax_press", "element_id": <integer id>}
 - {"type": "click", "x": <0-1000>, "y": <0-1000>}
 - {"type": "double_click", "x": <0-1000>, "y": <0-1000>}
 - {"type": "right_click", "x": <0-1000>, "y": <0-1000>}
@@ -58,11 +56,11 @@ def format_ax_elements(
     ax_snapshot: AXSnapshot | None,
     geometry: DisplayGeometry,
     *,
-    max_elements: int = 80,
+    max_elements: int = 45,
 ) -> str:
     """Formats pruned accessibility nodes in `0-1000` normalized coordinates."""
     if ax_snapshot is None:
-        return "(Accessibility tree unavailable)"
+        return "Frontmost App: Unknown\n(Accessibility tree unavailable)"
 
     header = f"Frontmost App: {ax_snapshot.app_name}"
     if ax_snapshot.bundle_id:
@@ -90,22 +88,20 @@ def format_ax_elements(
         if "AXPress" in el.actions:
             flags.append("press")
         flag_str = f" ({','.join(flags)})" if flags else ""
-        lines.append(f'#{el.id} {role} "{label}" [{nx},{ny},{nw},{nh}]{flag_str}')
+        lines.append(f'id={el.id} {role} "{label}" [{nx},{ny},{nw},{nh}]{flag_str}')
 
     if len(ax_snapshot.elements) > max_elements or ax_snapshot.truncated:
         lines.append(f"... ({len(ax_snapshot.elements)} elements shown)")
     return "\n".join(lines)
 
 
-def build_messages(obs: Observation, *, max_ax_elements: int = 80) -> tuple[str, str]:
+def build_messages(obs: Observation, *, max_ax_elements: int = 45) -> tuple[str, str]:
     """Builds `(system_prompt, user_prompt)` for the current observation."""
     system_prompt = _COACH_SYSTEM_PROMPT if obs.mode == "coach" else _RUN_SYSTEM_PROMPT
 
     geom = obs.frame.geometry
-    front_app = obs.ax_snapshot.app_name if obs.ax_snapshot is not None else "Unknown"
     parts = [
         f"Goal: {obs.goal}",
-        f"Frontmost App: {front_app}",
         f"Display: {geom.width:.0f}x{geom.height:.0f} logical pts (capture {geom.capture_width}x{geom.capture_height}px)",
         "",
         format_ax_elements(obs.ax_snapshot, geom, max_elements=max_ax_elements),

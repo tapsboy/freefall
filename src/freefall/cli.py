@@ -829,6 +829,11 @@ def _print_agent_step(step: int, turn: Any, executed: tuple[str, ...]) -> None:
         stats += f" · {turn.tokens_per_sec:.1f} tok/s"
     console.print(f"\n[bold cyan]Step {step}[/bold cyan] [dim]({stats})[/dim]")
     console.print(f"  {turn.explanation}")
+    if getattr(turn, "parse_error", False) and getattr(turn, "raw_text", ""):
+        preview = " ".join(str(turn.raw_text).split())
+        if len(preview) > 160:
+            preview = preview[:157] + "..."
+        console.print(f"  [dim]raw: {preview}[/dim]")
     if executed:
         console.print(f"  [green]→[/green] {', '.join(executed)}")
 
