@@ -213,7 +213,11 @@ Ask “Where is the file menu?” and start another question mid-reply. Check th
 
 Ask a follow-up such as “What keyboard shortcut does that?” The coach keeps up to four question and answer pairs in memory, capped at 300 characters per side. Answers enter history when queued, so the coach may remember a reply you interrupted. Say **“Forget conversation”** to clear history. Exiting or fully reopening the audio device also clears it. Use `--profile balanced` to try a larger vision model.
 
-For speakers, try `uv run freefall voice --echo-cancel --metrics`. Swift requests native voice processing. Python also subtracts strongly correlated, delayed copies of Kokoro audio before VAD. If the current audio route rejects native processing, the CLI reports the fallback and uses CPU suppression alone. Room reflections, distortion and simultaneous speech can still cause missed or false interruptions. Headphones remain the most reliable option.
+For speakers, try `uv run freefall voice --echo-cancel --metrics`. After rebuilding, restart the daemon with `uv run freefall daemon stop` and `uv run freefall doctor`. Swift requests native voice processing with matching input and output formats. Python uses the playback clock to align Kokoro audio and subtract up to six delayed copies before speech detection. If the current audio route rejects native processing, the CLI reports the fallback and uses CPU suppression alone. Room reflections, distortion and simultaneous speech can still cause missed or false interruptions. Headphones remain the most reliable option.
+
+With speakers or headphones, Freefall checks for sustained speech during a reply and for 150 ms afterward. Strong speech can interrupt after two consecutive 32 ms voiced frames. Lower confidence requires a third frame. A sharp drop in energy restarts confirmation to reject brief impacts. Freefall keeps the start of your utterance. Pending approvals and executing commands still cancel on the first detected speech frame.
+
+To check for self-interruption, listen to 20 replies without speaking during playback and count unexpected cutoffs or new turns. Then interrupt replies deliberately. Repeat with headphones and record the route, fallback status and audible cutoff separately. The local model test `FREEFALL_VOICE_MODELS="$HOME/.cache/freefall/voice" uv run --extra voice pytest -k kokoro_reflections` simulates reflected speech and an overlapping question without opening audio devices.
 
 #### Optional desktop control
 
@@ -249,6 +253,9 @@ uv run --extra voice python benchmarks/voice.py
 uv run --extra voice python benchmarks/voice.py --short-prefix
 # Optionally compare a second local CTranslate2 English Whisper directory
 uv run --extra voice python benchmarks/voice.py --compare /path/to/whisper-base.en
+
+# Compare simulated impacts and speech without opening audio devices
+uv run --extra voice python benchmarks/barge_in.py
 
 # With an authorized, idle daemon and no other voice session
 uv run --extra voice python benchmarks/interrupt.py

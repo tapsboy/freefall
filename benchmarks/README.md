@@ -27,3 +27,17 @@ Native voice processing failed to initialize on the tested route. CPU fallback o
 ## Omni feasibility
 
 The installed mlx-vlm Qwen3 Omni implementation exposes a generator that emits text tokens and then audio chunks. The existing Brain returns a validated plan. Playing the model's raw speech stream would skip the point where Freefall checks the proposed action and obtains physical approval. Keep speech synthesis downstream of those checks. A future comparison should first measure coach-only response quality, memory, time to first audio and cancellation against the same prompts. No Omni weights were loaded or timed.
+
+### Playback noise regression, December 15, 2026
+
+Run `uv run --extra voice python benchmarks/barge_in.py` after voice setup. The test generates brief ringing impacts with randomized frequencies, decay and onset. It compares the previous two-frame rule with the current playback decision on identical Silero scores.
+
+| Input | Previous triggers | Current triggers |
+| --- | ---: | ---: |
+| 500 development impacts | 15 | 0 |
+| 500 additional impacts | 14 | 0 |
+| 13 Kokoro phrases including “stop”, “wait” and “no” | 13 | 13 |
+
+In two runs both rules triggered at the same frame for each of the 13 phrases. Synthesized timing varied between runs. Median clip start to detection was 160 ms and p95 was 237–250 ms, including leading silence. “Stop” took 256–288 ms. This measures audio frames before RPC or output delay. The historical device timings above used the first positive frame. The device benchmark now includes playback confirmation.
+
+Synthetic impacts cover one class of sounds. Repeat the speaker and headphone tests with real background activity and human interruption before drawing conclusions about acoustic performance.

@@ -14,7 +14,7 @@ import soxr
 from voice import QUESTIONS, report
 
 from freefall.client import FreefallClient
-from freefall.voice import WINDOW, Silero, Speech, VoiceOptions, open_audio
+from freefall.voice import WINDOW, PlaybackGate, Silero, Speech, VoiceOptions, open_audio
 
 
 async def measure(client, rate, clips, vad):
@@ -24,6 +24,7 @@ async def measure(client, rate, clips, vad):
         audio = soxr.resample(clip, 24000, rate)
         resampler = soxr.ResampleStream(rate, 16000, 1, quality="LQ")
         vad.reset()
+        gate = PlaybackGate()
         pending = np.empty(0, dtype=np.float32)
         generation = await client.call("voice.interrupt")
         if not await client.call("voice.play", {"generation": generation, "pcm": silence}):
@@ -44,7 +45,7 @@ async def measure(client, rate, clips, vad):
             offset += count
             while len(pending) >= WINDOW:
                 frame, pending = pending[:WINDOW], pending[WINDOW:]
-                if await asyncio.to_thread(vad, frame):
+                if gate.update(frame, await asyncio.to_thread(vad.score, frame), None):
                     result = await client.call("voice.interrupt", {"timed": True})
                     if result["playing"]:
                         timings.append((time.monotonic() - onset) * 1000)

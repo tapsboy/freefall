@@ -37,12 +37,15 @@ class Silero:
         self.context = np.zeros(64, dtype=np.float32)
 
     def __call__(self, frame: np.ndarray) -> bool:
+        return self.score(frame) >= .5
+
+    def score(self, frame: np.ndarray) -> float:
         samples = np.concatenate((self.context, frame))[None, :]
         output, self.h, self.c = self.session.run(
             None, {"input": samples, "h": self.h, "c": self.c}
         )
         self.context = frame[-64:].copy()
-        return output.item() >= 0.5
+        return output.item()
 
 
 class Speech:
@@ -158,21 +161,63 @@ class Metrics:
         print(f"{name} {samples[-1]:.1f} ms  p50 {p50:.1f}  p95 {p95:.1f}  n={len(samples)}")
 
 
+class PlaybackGate:
+    """Avoid treating Silero's lingering response to a fading impact as speech."""
+
+    def __init__(self):
+        self.count = 0
+        self.power = 0.
+        self.started = None
+
+    def update(self, frame, score, captured):
+        power = float(frame @ frame)
+        if score < .5 or power <= 0:
+            self.count = 0
+            self.started = None
+        else:
+            # A drop of more than 6 dB in 32 ms restarts confirmation.
+            # Relative power keeps this independent of microphone gain.
+            if not self.count:
+                self.started = captured
+            if power < .25 * self.power:
+                self.count = 0
+            self.count += 1
+        self.power = power
+        return self.count >= 3 or (self.count >= 2 and score >= .75)
+
+
 class PlaybackReference:
     """Remove strongly correlated copies of recent playback before Silero.
 
     Native voice processing handles room acoustics on compatible devices.
-    This inexpensive second line of defense models a single delayed copy.
+    Fit a few delayed copies per frame to account for early reflections.
     """
 
-    def __init__(self, pcm: str, started: float):
-        import soxr
-
+    def __init__(self, pcm: str, started: float, *, suppress=True):
         samples = np.frombuffer(base64.b64decode(pcm), dtype="<f4")
-        self.audio = soxr.resample(samples, 24000, 16000)
+        self.duration = len(samples) / 24000
+        self.audio = None
+        if suppress:
+            import soxr
+            self.audio = soxr.resample(samples, 24000, 16000)
         self.started = started
+        self.finished = None
+
+    def expired(self, batch, now):
+        elapsed = batch.get("playbackSeconds")
+        if elapsed is not None:
+            self.started = now - elapsed
+        if batch.get("playing") is False and self.finished is None:
+            self.finished = now
+        # Keep a short room tail after natural completion. Older daemons
+        # lack playback telemetry, so bound their reference by PCM duration.
+        if self.finished is not None:
+            return now - self.finished > .15
+        return now - self.started > self.duration + 1
 
     def filter(self, frame, now):
+        if self.audio is None:
+            return frame
         # Search a bounded range for output delay, hardware buffering and echo.
         position = int((now - self.started) * 16000)
         window = self.audio[max(0, position - 16000):max(0, position + 1600)]
@@ -181,13 +226,26 @@ class PlaybackReference:
             return frame
         sums = np.cumsum(np.r_[0., window * window], dtype=np.float64)
         power = sums[WINDOW:] - sums[:-WINDOW]
-        dots = np.correlate(window, frame, mode="valid")
-        scores = dots ** 2 / (energy * power + 1e-12)
-        index = int(scores.argmax())
-        if scores[index] < 0.55 or power[index] < 1e-7:
-            return frame
-        gain = float(dots[index] / power[index])
-        return frame - gain * window[index:index + WINDOW]
+        residual = frame
+        paths = []
+        # Sparse matching pursuit. Only accept the fit if the combined
+        # paths explain most of the signal. Never modify the input in place.
+        for _ in range(6):
+            dots = np.correlate(window, residual, mode="valid")
+            scores = dots ** 2 / (power + 1e-12)
+            index = int(scores.argmax())
+            if scores[index] < .08 * (residual @ residual) or power[index] < 1e-7:
+                break
+            paths.append(window[index:index + WINDOW])
+            # Refit earlier gains as each reflection is added. Voiced
+            # phonemes can be strongly correlated with their own echoes.
+            basis = np.column_stack(paths)
+            gains = np.linalg.lstsq(basis, frame, rcond=1e-5)[0]
+            residual = frame - basis @ gains
+            if residual @ residual < .10 * energy:
+                return np.zeros_like(frame)
+        return residual if residual @ residual < .45 * energy else frame
+
 
 
 class VoiceLoop:
@@ -202,6 +260,7 @@ class VoiceLoop:
         self.options = options
         self.conversation = deque(maxlen=4)
         self.reference = None
+        self.gate = PlaybackGate()
         self.metrics = Metrics()
         self.controlling = False
         self.awaiting_approval = False
@@ -323,9 +382,10 @@ class VoiceLoop:
         pcm = await loop.run_in_executor(self.worker, self.speech.synthesize, answer)
         if self.options.metrics:
             self.metrics.record("Kokoro", time.monotonic() - tts_start)
-        if self.options.echo_cancel:
-            self.reference = PlaybackReference(pcm, time.monotonic())
         accepted = await self.client.call("voice.play", {"generation": generation, "pcm": pcm})
+        if accepted and generation == self.generation:
+            self.reference = PlaybackReference(pcm, time.monotonic(), suppress=self.options.echo_cancel)
+            self.gate = PlaybackGate()
         if self.options.show_transcript and accepted:
             print(f"Freefall {display_text(answer[:600])}", flush=True)
         if accepted and route == "coach" and generation == self.generation:
@@ -333,11 +393,19 @@ class VoiceLoop:
         if self.options.metrics and accepted and route != "control":
             self.metrics.record("Endpoint to playback queued", time.monotonic() - start)
 
-    async def feed(self, frame, voiced, captured=None):
+    async def feed(self, frame, score, captured=None):
+        voiced = score >= .5
         if not self.frames:
+            # Never defer revocation of pending or executing commands.
+            confirming = self.reference is not None and not (self.controlling or self.awaiting_approval)
+            if confirming:
+                voiced = self.gate.update(frame, score, captured)
             if not voiced:
                 self.preroll.append(frame)
                 return
+            if confirming:
+                captured = self.gate.started
+            self.reference = None
             if self.awaiting_approval:
                 print("[approval] Speech detected. Pending approval cancelled.", flush=True)
             if self.controlling:
@@ -381,9 +449,17 @@ class VoiceLoop:
                 if task and task.done():
                     task.result()
             end = None
-            if self.options.metrics:
+            if self.options.metrics or self.options.echo_cancel or self.reference is not None:
                 batch = await self.client.call("voice.read", {"timed": True})
+                # Pre-timing daemons can still serve basic headphone coaching.
+                if isinstance(batch, str):
+                    batch = {"pcm": batch, "age": None}
                 encoded = batch["pcm"]
+                if self.reference is not None and (
+                    batch.get("generation", self.generation) != self.generation
+                    or self.reference.expired(batch, time.monotonic())
+                ):
+                    self.reference = None
                 if batch["age"] is not None:
                     end = time.monotonic() - batch["age"]
             else:
@@ -399,12 +475,8 @@ class VoiceLoop:
                 if end is not None:
                     captured = end - (len(pending) + WINDOW + resampler.delay()) / 16000
                 if self.reference is not None:
-                    now = time.monotonic()
-                    if now - self.reference.started > len(self.reference.audio) / 16000 + 1:
-                        self.reference = None
-                    else:
-                        frame = self.reference.filter(frame, now)
-                await self.feed(frame, await asyncio.to_thread(vad, frame), captured)
+                    frame = self.reference.filter(frame, captured if captured is not None else time.monotonic())
+                await self.feed(frame, await asyncio.to_thread(vad.score, frame), captured)
 
 
 async def open_audio(client, options):
@@ -423,7 +495,7 @@ async def open_audio(client, options):
     except FreefallRPCError as exc:
         if not options.echo_cancel or exc.code != "ECHO_UNAVAILABLE":
             raise
-        print("Native voice processing unavailable. Using CPU echo suppression. Headphones recommended.")
+        print(f"Native voice processing unavailable. {exc.message} Using CPU echo suppression. Headphones recommended.")
         return await client.call("voice.open")
 
 
