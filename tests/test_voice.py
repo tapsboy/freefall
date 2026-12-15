@@ -12,7 +12,7 @@ from freefall.agent import AgentConfig, FreefallAgent
 from freefall.brain import MockBrain, PlanTurn
 from freefall.client import FreefallClient
 from freefall.protocol import FreefallError, FreefallRPCError
-from freefall.voice import (END_SILENCE, WINDOW, PlaybackReference, VoiceLoop, VoiceOptions,
+from freefall.voice import (END_SILENCE, WINDOW, PlaybackGate, PlaybackReference, VoiceLoop, VoiceOptions,
                             listen_with_recovery, open_audio, run_voice)
 
 
@@ -33,7 +33,7 @@ def session():
 
 async def frames(session, count, voiced=True):
     for _ in range(count):
-        await session.feed(np.zeros(WINDOW, dtype=np.float32), voiced)
+        await session.feed(np.full(WINDOW, .01 if voiced else 0., dtype=np.float32), voiced)
     await asyncio.sleep(0)
 
 
@@ -56,6 +56,8 @@ async def test_prefetch_and_coach_once_without_rearming_yield(session):
     client.snapshot.assert_awaited_once()
     client.resume.assert_not_awaited()
     session.speech.synthesize.assert_called_once_with("Use the menu")
+    client.call.assert_awaited_with("voice.play", {"generation": 1, "pcm": "AAAAAA=="})
+    await frames(session, 1)
     client.call.assert_awaited_with("voice.play", {"generation": 1, "pcm": "AAAAAA=="})
     await frames(session, 1)
     client.call.assert_awaited_with("voice.interrupt")
@@ -582,12 +584,11 @@ def test_kokoro_reflections_and_second_speaker():
 
     def interrupts(samples):
         vad = Silero()
-        previous = False
+        gate = PlaybackGate()
         for i in range(0, len(samples) - WINDOW, WINDOW):
-            voiced = vad(ref.filter(samples[i:i + WINDOW], i / 16000))
-            if voiced and previous:
+            frame = ref.filter(samples[i:i + WINDOW], i / 16000)
+            if gate.update(frame, vad.score(frame), i / 16000):
                 return True
-            previous = voiced
         return False
 
     assert not interrupts(echo)
@@ -602,6 +603,24 @@ async def test_confirmation_time_included_in_interrupt_metric(session):
     session.client.call.side_effect = [{"generation": 2, "playing": True}]
     session.reference = Mock()
     start = time.monotonic() - .08
-    await session.feed(np.zeros(WINDOW), True, start)
-    await session.feed(np.zeros(WINDOW), True, start + .032)
+    await session.feed(np.ones(WINDOW), True, start)
+    await session.feed(np.ones(WINDOW), True, start + .032)
     assert session.metrics.values["First voiced frame to interrupt ACK"][0] >= 80
+
+
+async def test_decaying_impact_does_not_interrupt_playback(session):
+    session.reference = Mock()
+    for amplitude, score in [(1., .75), (.18, .91), (.03, .77), (.005, .23)]:
+        await session.feed(np.full(WINDOW, amplitude, dtype=np.float32), score)
+    session.client.call.assert_not_awaited()
+    assert not session.frames
+
+
+async def test_weak_but_sustained_voice_can_interrupt(session):
+    session.reference = Mock()
+    frame = np.full(WINDOW, .001, dtype=np.float32)
+    for score in (.55, .6):
+        await session.feed(frame, score)
+    session.client.call.assert_not_awaited()
+    await session.feed(frame, .62)
+    session.client.call.assert_awaited_once_with("voice.interrupt")
