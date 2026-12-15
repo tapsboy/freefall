@@ -49,7 +49,7 @@ async def test_prefetch_and_coach_once_without_rearming_yield(session):
     await frames(session, END_SILENCE, False)
     await session.reply
     obs, = session.agent.brain.observations
-    assert obs.goal == "Which menu?" and obs.mode == "coach"
+    assert obs.goal == "Which menu?" and obs.mode == "coach" and obs.voice
     assert obs.frame is client.snapshot.return_value
     assert obs.ax_snapshot is client.ax_snapshot.return_value
     client.snapshot.assert_awaited_once()

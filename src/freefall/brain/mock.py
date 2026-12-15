@@ -54,6 +54,7 @@ class MockBrain:
             geometry=obs.frame.geometry,
             ax_snapshot=obs.ax_snapshot,
             mode=obs.mode,
+            voice=obs.voice,
             coord_space=self.coord_space,
         )
 

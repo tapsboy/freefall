@@ -197,6 +197,8 @@ uv run freefall voice --check-mic
 uv run freefall voice
 ```
 
+Switch to Notes and ask “Where is the option to open a new note?” Voice asks the model to describe the location and circle a matching accessibility control when available. Check the result against the actual toolbar. The small model can misidentify controls or shortcuts.
+
 Ask “Where is the file menu?” and start another question mid-reply. Check that playback cuts off, the old reply stays cancelled and the new question gets a fresh answer. Move the mouse to verify Yield stays latched. Double Esc stops both devices. Ctrl+C exits. Use `freefall safety resume` explicitly before restarting after a hard stop.
 
 * If the audio engine stops, Swift tries to restart it in place. If the input rate changes or restart fails, voice can reopen the devices up to three times. Wait for “Listening again” and repeat your question. If it keeps stopping, check both devices in System Settings → Sound and try the built-in microphone.

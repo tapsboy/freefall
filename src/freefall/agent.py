@@ -342,6 +342,7 @@ class FreefallAgent:
                 ax_snapshot=ax_snapshot,
                 history=tuple(history[-self.config.history_window :]),
                 stall_count=0,
+                voice=initial is not None,
             )
             await self._notify_status(f"Thinking ({self.brain.model_id})...")
             turn = await self.brain.plan(obs)

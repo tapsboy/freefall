@@ -58,6 +58,7 @@ class Observation:
     ax_snapshot: AXSnapshot | None = None
     history: tuple[StepRecord, ...] = ()
     stall_count: int = 0
+    voice: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -623,10 +624,18 @@ def parse_plan_turn(
     ax_snapshot: AXSnapshot | None = None,
     mode: BrainMode = "run",
     coord_space: CoordSpace = "norm1000",
+    voice: bool = False,
 ) -> PlanTurn:
     """Parses raw VLM text into a validated `PlanTurn` in canonical logical coordinates."""
     data = _extract_json_dict(raw_text)
     if data is None:
+        # Small models sometimes answer aloud in plain prose. This fallback
+        # is speech-only and never interprets malformed JSON as an action.
+        if voice and mode == "coach":
+            answer = raw_text.strip()
+            if answer and not any(c in answer for c in "{}[]`<>"):
+                return PlanTurn(explanation=answer, done=True, raw_text=raw_text)
+            return PlanTurn(explanation="Could you rephrase that?", done=True, raw_text=raw_text)
         return PlanTurn(
             explanation="Model output was truncated or not valid JSON.",
             actions=(),
@@ -662,6 +671,9 @@ def parse_plan_turn(
                     if parsed_act is not None:
                         actions.append(parsed_act)
 
+    if voice and mode == "coach":
+        explanation = explanation or summary or "Could you rephrase that?"
+        summary = None
     if not explanation:
         explanation = summary or ("Done." if done else "Next step.")
 
