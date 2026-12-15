@@ -28,6 +28,7 @@ ConfirmCallback = Callable[[Action, GuardrailDecision], Awaitable[bool]]
 YieldCallback = Callable[[str], Awaitable[bool]]
 StepCallback = Callable[[int, PlanTurn, tuple[str, ...]], Awaitable[None] | None]
 CoachWaitCallback = Callable[[PlanTurn, asyncio.Event], Awaitable[None]]
+StatusCallback = Callable[[str], Awaitable[None] | None]
 
 
 def dhash_hamming_distance(a: str, b: str) -> int:
@@ -49,7 +50,7 @@ class AgentConfig:
     settle_delay_s: float = 0.35
     follow: bool = False
     follow_poll_s: float = 0.75
-    follow_dhash_threshold: int = 4
+    follow_dhash_threshold: int = 2
     auto_approve: bool = False
     enable_fast_path: bool = True
     excluded_bundle_ids: tuple[str, ...] = ()
@@ -80,6 +81,7 @@ class FreefallAgent:
         on_yield: YieldCallback | None = None,
         on_step: StepCallback | None = None,
         on_coach_wait: CoachWaitCallback | None = None,
+        on_status: StatusCallback | None = None,
     ) -> None:
         self.client = client
         self.brain = brain
@@ -88,6 +90,7 @@ class FreefallAgent:
         self.on_yield = on_yield
         self.on_step = on_step
         self.on_coach_wait = on_coach_wait
+        self.on_status = on_status
 
         self._safety_state: str = "ready"
         self._safety_reason: str = ""
@@ -131,13 +134,21 @@ class FreefallAgent:
             watcher.cancel()
             try:
                 await watcher
-            except asyncio.CancelledError:
+            except BaseException:
                 pass
+
+            async def _cleanup_overlay() -> None:
+                try:
+                    if not keep_coach_annotations:
+                        await self.client.clear_annotations()
+                    await self.client.set_overlay_mode("idle")
+                except (FreefallError, OSError):
+                    pass
+
+            cleanup_task = asyncio.create_task(_cleanup_overlay())
             try:
-                if not keep_coach_annotations:
-                    await self.client.clear_annotations()
-                await self.client.set_overlay_mode("idle")
-            except (FreefallError, OSError):
+                await asyncio.wait_for(asyncio.shield(cleanup_task), timeout=1.5)
+            except BaseException:
                 pass
 
     async def _watch_safety_events(self) -> None:
@@ -170,6 +181,12 @@ class FreefallAgent:
     async def _notify_step(self, step: int, turn: PlanTurn, labels: tuple[str, ...]) -> None:
         if self.on_step is not None:
             res = self.on_step(step, turn, labels)
+            if asyncio.iscoroutine(res):
+                await res
+
+    async def _notify_status(self, message: str) -> None:
+        if self.on_status is not None:
+            res = self.on_status(message)
             if asyncio.iscoroutine(res):
                 await res
 
@@ -246,6 +263,7 @@ class FreefallAgent:
     # ------------------------------------------------------------------
 
     async def _run_coach_loop(self, goal: str) -> AgentResult:
+        await self.client.resume()
         await self.client.set_overlay_mode("coaching", message="freefall · Coach Mode · Esc×2 to clear")
         history: list[StepRecord] = []
         last_dhash: str | None = None
@@ -260,6 +278,7 @@ class FreefallAgent:
                     history=tuple(history),
                 )
 
+            await self._notify_status("Capturing screen...")
             frame, ax_snapshot = await self._capture_context()
             last_dhash = frame.dhash
             obs = Observation(
@@ -270,7 +289,17 @@ class FreefallAgent:
                 history=tuple(history[-self.config.history_window :]),
                 stall_count=0,
             )
+            await self._notify_status(f"Thinking ({self.brain.model_id})...")
             turn = await self.brain.plan(obs)
+
+            if self._stop_event.is_set() or self._safety_state == "stopped":
+                return AgentResult(
+                    status="stopped",
+                    mode="coach",
+                    steps=len(history),
+                    summary="Coaching stopped by user.",
+                    history=tuple(history),
+                )
 
             # Coach mode default TTL: persistent if waiting/following, else 15s auto-expire.
             ttl = None if (self.config.follow or self.on_coach_wait is not None) else 15000
@@ -317,11 +346,21 @@ class FreefallAgent:
                 )
 
             # In --follow mode, wait until screen dHash changes significantly or user stops.
+            await self._notify_status(
+                "Watching for screen changes — switch apps or click (Esc×2 / Ctrl+C to stop)..."
+            )
             while not self._stop_event.is_set() and self._safety_state != "stopped":
-                await asyncio.sleep(self.config.follow_poll_s)
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=self.config.follow_poll_s)
+                    break
+                except asyncio.TimeoutError:
+                    pass
                 if self._stop_event.is_set() or self._safety_state == "stopped":
                     break
-                probe = await self.client.snapshot(include_image=False)
+                try:
+                    probe = await asyncio.wait_for(self.client.snapshot(include_image=False), timeout=4.0)
+                except (asyncio.TimeoutError, FreefallError):
+                    continue
                 if last_dhash is not None and dhash_hamming_distance(last_dhash, probe.dhash) >= self.config.follow_dhash_threshold:
                     break
 
@@ -404,6 +443,7 @@ class FreefallAgent:
                         history=tuple(history),
                     )
 
+            await self._notify_status("Capturing screen...")
             frame, ax_snapshot = await self._capture_context()
             if last_dhash is not None and dhash_hamming_distance(last_dhash, frame.dhash) <= 1:
                 stall_count += 1
@@ -419,7 +459,17 @@ class FreefallAgent:
                 history=tuple(history[-self.config.history_window :]),
                 stall_count=stall_count,
             )
+            await self._notify_status(f"Thinking ({self.brain.model_id})...")
             turn = await self.brain.plan(obs)
+
+            if self._stop_event.is_set() or self._safety_state == "stopped":
+                return AgentResult(
+                    status="stopped",
+                    mode="run",
+                    steps=len(history),
+                    summary="Stopped by user.",
+                    history=tuple(history),
+                )
 
             if turn.annotations:
                 await self._draw_annotations(

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
+import select
+import sys
 from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated, Any
@@ -789,27 +792,35 @@ def safety_watch_cmd(
 
 
 async def _wait_for_enter_or_stop(prompt_text: str, stop_event: asyncio.Event | None = None) -> str | None:
-    """Reads a line from stdin in a worker thread, returning early if `stop_event` fires."""
-    input_task = asyncio.create_task(asyncio.to_thread(input, prompt_text))
-    if stop_event is None:
+    """Polls stdin non-blockingly with `select`, returning `None` immediately if `stop_event` fires."""
+    if prompt_text:
+        sys.stdout.write(prompt_text)
+        sys.stdout.flush()
+
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            return None
+
         try:
-            return await input_task
-        except EOFError:
+            readable, _, _ = select.select([sys.stdin], [], [], 0.0)
+        except (OSError, ValueError, io.UnsupportedOperation, AttributeError):
+            if stop_event is not None:
+                await stop_event.wait()
+                return None
             return ""
 
-    stop_task = asyncio.create_task(stop_event.wait())
-    done, pending = await asyncio.wait(
-        {input_task, stop_task},
-        return_when=asyncio.FIRST_COMPLETED,
-    )
-    for task in pending:
-        task.cancel()
-    if stop_task in done:
-        return None
-    try:
-        return input_task.result()
-    except EOFError:
-        return ""
+        if readable:
+            line = sys.stdin.readline()
+            return "" if line == "" else line.rstrip("\r\n")
+
+        if stop_event is not None:
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=0.05)
+                return None
+            except asyncio.TimeoutError:
+                continue
+        else:
+            await asyncio.sleep(0.05)
 
 
 def _print_agent_step(step: int, turn: Any, executed: tuple[str, ...]) -> None:
@@ -899,6 +910,7 @@ def coach(
                     cfg,
                     on_step=_print_agent_step,
                     on_coach_wait=None if (follow or no_wait) else _wait_dismiss,
+                    on_status=lambda msg: console.print(f"[dim]{msg}[/dim]"),
                 )
                 result = await agent.coach(goal)
                 _print_agent_result(result)
@@ -999,6 +1011,7 @@ def run(
                     on_confirm=_confirm,
                     on_yield=_on_yield,
                     on_step=_print_agent_step,
+                    on_status=lambda msg: console.print(f"[dim]{msg}[/dim]"),
                 )
                 agent_holder.append(agent)
                 result = await agent.run(goal)

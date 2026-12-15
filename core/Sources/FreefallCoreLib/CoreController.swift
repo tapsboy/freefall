@@ -81,7 +81,10 @@ public final class CoreController: @unchecked Sendable {
             }
             switch transition.state {
             case .yielded:
-                self.overlay.setMode(.yielded, message: "freefall · Yielded to You (\(transition.reason))")
+                // Coach Mode never takes over the cursor, so keep coaching HUD intact when the user moves the mouse.
+                if self.overlay.currentMode() != .coaching {
+                    self.overlay.setMode(.yielded, message: "freefall · Yielded to You (\(transition.reason))")
+                }
             case .stopped:
                 self.overlay.setMode(.stopped, message: "freefall · Stopped (\(transition.reason))")
                 // Auto-dismiss red flash after a short beat so the screen returns clean.

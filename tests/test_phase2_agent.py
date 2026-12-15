@@ -26,7 +26,7 @@ from freefall.brain import (
     snap_annotation_to_ax,
 )
 from freefall.brain.prompts import _COACH_SYSTEM_PROMPT, _RUN_SYSTEM_PROMPT
-from freefall.cli import app
+from freefall.cli import _wait_for_enter_or_stop, app
 from freefall.client import FreefallClient
 from freefall.fastpath import match_fast_path, split_leading_open_app
 from freefall.guardrails import evaluate_action
@@ -613,3 +613,79 @@ def test_cli_coach_and_run_help() -> None:
     assert res_run.exit_code == 0, res_run.output
     assert "--yes" in res_run.output
     assert "--no-fast-path" in res_run.output
+
+
+async def test_coach_stop_during_inference_skips_annotations() -> None:
+    class _StubClient:
+        def __init__(self) -> None:
+            self.annotate_calls = 0
+            self.modes: list[str] = []
+
+        async def configure_capture(self, **kwargs: Any) -> dict[str, Any]:
+            return {}
+
+        async def resume(self) -> dict[str, Any]:
+            return {"state": "ready", "eventTapActive": False}
+
+        async def set_overlay_mode(self, mode: str, *, message: str | None = None) -> None:
+            self.modes.append(mode)
+
+        async def clear_annotations(self) -> None:
+            pass
+
+        async def annotate(self, *args: Any, **kwargs: Any) -> str:
+            self.annotate_calls += 1
+            return "ann-1"
+
+        async def snapshot(self, *, include_image: bool = True) -> CapturedFrame:
+            return _sample_frame(dhash="1111111111111111")
+
+        async def ax_snapshot(self, **kwargs: Any) -> AXSnapshot:
+            return _sample_ax()
+
+        async def events(self):
+            if False:
+                yield None
+
+    client = _StubClient()
+
+    class _SlowBrain:
+        model_id = "slow-mock"
+
+        def __init__(self) -> None:
+            self.agent: FreefallAgent | None = None
+
+        async def plan(self, obs: Observation) -> PlanTurn:
+            # Simulate Esc×2 arriving while the VLM is still running inference
+            assert self.agent is not None
+            self.agent._stop_event.set()
+            return PlanTurn(
+                explanation="Click Save.",
+                annotations=(AnnotationSpec(kind="circle", x=100, y=100),),
+                done=True,
+            )
+
+        async def close(self) -> None:
+            pass
+
+    brain = _SlowBrain()
+    agent = FreefallAgent(client, brain, AgentConfig(max_steps=3))  # type: ignore[arg-type]
+    brain.agent = agent
+
+    res = await agent.coach("How do I save?")
+    assert res.status == "stopped"
+    assert client.annotate_calls == 0
+    assert client.modes[-1] == "idle"
+
+
+async def test_wait_for_enter_or_stop_returns_immediately_on_stop() -> None:
+    stop_event = asyncio.Event()
+
+    async def _fire() -> None:
+        await asyncio.sleep(0.03)
+        stop_event.set()
+
+    fire_task = asyncio.create_task(_fire())
+    result = await asyncio.wait_for(_wait_for_enter_or_stop("", stop_event), timeout=0.3)
+    await fire_task
+    assert result is None
