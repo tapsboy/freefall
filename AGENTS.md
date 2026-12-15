@@ -59,6 +59,7 @@ macOS uses three incompatible coordinate systems:
 ### Voice preview
 * Run `uv sync --extra voice` and follow the README for weights. Check `uv run freefall voice --check-mic` separately before listening. Never store audio or transcripts in traces.
 * The Swift UDS methods `voice.permission` and `voice.request_permission` separate status from prompting. `voice.open` returns the hardware rate and reserves one connection. `voice.read` drains mono Float32 little-endian PCM as base64. `voice.interrupt` stops playback and returns the next generation. `voice.play` accepts matching `generation` and base64 `pcm` at 24 kHz. `voice.close`, disconnect and hard Stop release both devices.
+* For a stopped audio engine, Swift first tries an in-place restart at the same sample rate and invalidates old playback. If a full reopen is needed, cancel the old turn before closing and reopening the stream. Reset VAD and resampling for the new device rate. Bound retries and propagate safety Stop and ownership errors immediately.
 * Python uses CPU Silero (streaming state tied to the pinned faster-whisper version) independently of the single CPU Whisper/Kokoro worker. Prefetch screen and AX around 224 ms and reuse the result only for that coach turn. Never rearm safety from speech. Keep the existing MLX executor separate. Test cancellation offline and measure acoustic barge-in separately from RPC timing.
 
 ### G. Guardrails

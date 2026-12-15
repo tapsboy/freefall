@@ -33,11 +33,15 @@ final class VoiceAudio {
     fileprivate let microphone = MicrophoneBuffer()
     fileprivate let owner: Int
     fileprivate var generation = 0
+    fileprivate let sampleRate: Double
+    private var lastRestart: ContinuousClock.Instant?
+    private var restartCount = 0
 
     init(owner: Int) throws {
         self.owner = owner
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
+        sampleRate = format.sampleRate
         guard format.sampleRate > 0, format.channelCount > 0,
               format.commonFormat == .pcmFormatFloat32, !format.isInterleaved else {
             throw RPCError(code: "AUDIO", message: "No compatible microphone.")
@@ -46,6 +50,24 @@ final class VoiceAudio {
         engine.connect(player, to: engine.mainMixerNode, format: output)
         microphone.install(on: input, format: format)
         try engine.start()
+    }
+
+    // Opening a Bluetooth mic can switch the output route, stopping the
+    // engine. Closing the input immediately can undo that switch every time.
+    fileprivate func ensureRunning() throws {
+        guard !engine.isRunning else { return }
+        let now = ContinuousClock.now
+        if let lastRestart, now - lastRestart > .seconds(10) { restartCount = 0 }
+        if restartCount < 3, engine.inputNode.outputFormat(forBus: 0).sampleRate == sampleRate {
+            restartCount += 1
+            lastRestart = now
+            player.stop()
+            generation += 1
+            _ = microphone.drain()
+            try? engine.start()
+            if engine.isRunning { return }
+        }
+        throw RPCError(code: "AUDIO", message: "Audio device stopped.")
     }
 
     static func permission() -> String {
@@ -89,22 +111,21 @@ final class VoiceSession {
             }
             let audio = try VoiceAudio(owner: owner)
             active = audio
-            return .double(audio.engine.inputNode.outputFormat(forBus: 0).sampleRate)
+            return .double(audio.sampleRate)
         }
         guard let audio = active, audio.owner == owner else {
             throw RPCError(code: "AUDIO", message: "No active voice session for this connection.")
         }
         switch request.method {
         case "voice.read":
-            guard audio.engine.isRunning else {
-                throw RPCError(code: "AUDIO", message: "Audio device stopped.")
-            }
+            try audio.ensureRunning()
             return .string(audio.microphone.drain().base64EncodedString())
         case "voice.interrupt":
             audio.generation += 1
             audio.player.stop()
             return .int(audio.generation)
         case "voice.play":
+            try audio.ensureRunning()
             // Concurrent RPC tasks can arrive out of order after cancellation.
             guard request.params?.int("generation") == audio.generation else { return .bool(false) }
             guard let encoded = request.params?.string("pcm"),

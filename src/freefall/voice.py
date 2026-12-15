@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from freefall.agent import FreefallAgent
-from freefall.protocol import FreefallError
+from freefall.protocol import FreefallError, FreefallRPCError
 
 # Silero v6 operates on 32 ms windows at 16 kHz.
 WINDOW = 512
@@ -26,6 +26,10 @@ class Silero:
         from faster_whisper.vad import get_vad_model
 
         self.session = get_vad_model().session
+        self.reset()
+
+    def reset(self):
+        """Forget speech from the previous device without reloading weights."""
         self.h = np.zeros((1, 1, 128), dtype=np.float32)
         self.c = np.zeros_like(self.h)
         self.context = np.zeros(64, dtype=np.float32)
@@ -135,6 +139,50 @@ class VoiceLoop:
                 await self.feed(frame, await asyncio.to_thread(vad, frame))
 
 
+async def listen_with_recovery(agent, speech, worker, vad, rate):
+    """Reopen the native graph after a device stop, never after a safety stop."""
+    client = agent.client
+    delays = (0.25, 0.5, 1.0)
+    attempts = 0
+    while True:
+        # Each device can have a different rate. Discard pending samples, VAD
+        # history and old reply tasks before processing the replacement stream.
+        session = VoiceLoop(agent, speech, worker)
+        started = time.monotonic()
+        try:
+            await session.listen(rate, vad)
+            return
+        except FreefallRPCError as exc:
+            # The original Phase 3 daemon also uses AUDIO for ownership errors.
+            if exc.code != "AUDIO" or exc.message != "Audio device stopped.":
+                raise
+            if time.monotonic() - started >= 10:
+                attempts = 0
+        finally:
+            await session.cancel()
+
+        await client.call("voice.close")
+        await client.clear_annotations()
+        vad.reset()
+        while True:
+            if attempts == len(delays):
+                raise FreefallError(
+                    "Audio did not stabilize. Check Sound input and output in System Settings, "
+                    "then retry freefall voice."
+                )
+            print(f"Audio device stopped. Reconnecting ({attempts + 1}/{len(delays)})...")
+            await asyncio.sleep(delays[attempts])
+            attempts += 1
+            try:
+                # Swift checks ownership, microphone permission and hard Stop.
+                rate = await client.call("voice.open")
+                break
+            except FreefallRPCError as exc:
+                if exc.code != "AUDIO" or exc.message != "No compatible microphone.":
+                    raise
+        print(f"Listening again at {rate:g} Hz. Please repeat your question.")
+
+
 async def run_voice(agent: FreefallAgent, directory: Path, request_mic: bool):
     client = agent.client
     permission = await client.call("voice.permission")
@@ -159,19 +207,17 @@ async def run_voice(agent: FreefallAgent, directory: Path, request_mic: bool):
     # Cancellation cannot preempt native inference. Serialize ASR/TTS separately
     # so a stale job cannot block the next VAD decision or overlap another job.
     worker = ThreadPoolExecutor(max_workers=1)
-    session = VoiceLoop(agent, speech, worker)
     opened = False
     try:
         rate = await client.call("voice.open")
         opened = True
         await agent.configure_capture()
         print("Listening for coaching questions. Double Esc or Ctrl+C to stop.")
-        await session.listen(rate, vad)
+        await listen_with_recovery(agent, speech, worker, vad, rate)
     finally:
         worker.shutdown(wait=False, cancel_futures=True)
         try:
             await client.call("voice.close")
         finally:
-            await session.cancel()
             if opened:
                 await client.clear_annotations()

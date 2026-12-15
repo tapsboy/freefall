@@ -11,8 +11,8 @@ import pytest
 from freefall.agent import AgentConfig, FreefallAgent
 from freefall.brain import MockBrain, PlanTurn
 from freefall.client import FreefallClient
-from freefall.protocol import FreefallError
-from freefall.voice import END_SILENCE, WINDOW, VoiceLoop, run_voice
+from freefall.protocol import FreefallError, FreefallRPCError
+from freefall.voice import END_SILENCE, WINDOW, VoiceLoop, listen_with_recovery, run_voice
 
 
 @pytest.fixture
@@ -130,3 +130,51 @@ async def test_synthetic_speech_round_trip(session):
     method, params = session.client.call.await_args.args
     assert method == "voice.play"
     assert len(base64.b64decode(params["pcm"])) > 2400
+
+
+async def test_recovery_replaces_stream_and_cancels_pending_work(session, monkeypatch):
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    streams = []
+    pending = asyncio.create_task(asyncio.Event().wait())
+
+    async def listen(loop, rate, vad):
+        streams.append((loop, rate))
+        if len(streams) == 1:
+            loop.reply = pending
+            loop.frames.append("stale")
+            raise FreefallRPCError("AUDIO", "Audio device stopped.")
+        assert pending.cancelled()
+        assert not loop.frames
+
+    monkeypatch.setattr(VoiceLoop, "listen", listen)
+    session.client.call.side_effect = [
+        True, FreefallRPCError("AUDIO", "No compatible microphone."), 16000
+    ]
+    vad = Mock()
+    await listen_with_recovery(session.agent, session.speech, session.worker, vad, 48000)
+    assert [rate for _, rate in streams] == [48000, 16000]
+    vad.reset.assert_called_once()
+    assert [call.args[0] for call in session.client.call.await_args_list] == [
+        "voice.close", "voice.open", "voice.open"
+    ]
+    session.client.resume.assert_not_awaited()
+
+
+@pytest.mark.parametrize("code", ["STOPPED", "AUDIO"])
+async def test_no_recovery_for_safety_or_ownership_errors(session, monkeypatch, code):
+    failure = FreefallRPCError(code, "Voice stopped." if code == "STOPPED" else "No active session.")
+    monkeypatch.setattr(VoiceLoop, "listen", AsyncMock(side_effect=failure))
+    with pytest.raises(FreefallRPCError) as error:
+        await listen_with_recovery(session.agent, session.speech, session.worker, Mock(), 48000)
+    assert error.value is failure
+    session.client.call.assert_not_awaited()
+
+
+async def test_recovery_bounded_when_engine_keeps_stopping(session, monkeypatch):
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    failure = FreefallRPCError("AUDIO", "Audio device stopped.")
+    monkeypatch.setattr(VoiceLoop, "listen", AsyncMock(side_effect=failure))
+    session.client.call.side_effect = [True, 48000] * 3 + [True]
+    with pytest.raises(FreefallError, match="did not stabilize"):
+        await listen_with_recovery(session.agent, session.speech, session.worker, Mock(), 48000)
+    assert session.client.call.await_count == 7
