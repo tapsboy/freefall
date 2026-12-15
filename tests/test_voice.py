@@ -241,8 +241,10 @@ async def test_voice_risky_action_requires_separate_approval(session):
     }
     session.client.call.side_effect = [1, True, False, True]
     await utterance(session, "Computer, please type sudo example")
-    # Bound for the task approval, then bound afresh for the separate risky-step approval.
-    assert [c.kwargs for c in session.client.ax_target.await_args_list] == [{"keyboard": True, "bind": True}] * 2
+    # Bound for the task approval, then for the risky-step approval only as the same target.
+    assert [c.kwargs for c in session.client.ax_target.await_args_list] == [
+        {"keyboard": True, "bind": True}, {"keyboard": True, "bind": True, "sameAs": "t1"}
+    ]
     confirmations = [c.args[1]["text"] for c in session.client.call.await_args_list
                      if c.args[0] == "voice.confirm"]
     assert len(confirmations) == 2 and "privilege escalation" in confirmations[1]
