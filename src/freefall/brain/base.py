@@ -59,6 +59,7 @@ class Observation:
     history: tuple[StepRecord, ...] = ()
     stall_count: int = 0
     voice: bool = False
+    conversation: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

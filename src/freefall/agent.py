@@ -135,12 +135,21 @@ class FreefallAgent:
             excluded_bundle_ids=list(self.config.excluded_bundle_ids) or None,
         )
 
-    async def coach_prefetched(self, goal: str, context: Context) -> AgentResult:
+    async def coach_prefetched(
+        self, goal: str, context: Context, conversation: tuple[tuple[str, str], ...] = ()
+    ) -> AgentResult:
         """Continue an armed voice session without rearming Yield or Stop."""
-        return await self._execute_session(goal, mode="coach", initial=context)
+        return await self._execute_session(goal, mode="coach", initial=context, conversation=conversation)
+
+    async def run_voice_command(self, goal: str) -> AgentResult:
+        """Use fresh observations after approval. Never resume a yielded voice session."""
+        if self.config.auto_approve or self.on_yield is not None:
+            raise FreefallError("Voice commands cannot bypass confirmation or resume takeover.")
+        return await self._execute_session(goal, mode="run", rearm=False)
 
     async def _execute_session(
-        self, goal: str, *, mode: BrainMode, initial: Context | None = None
+        self, goal: str, *, mode: BrainMode, initial: Context | None = None,
+        conversation: tuple[tuple[str, str], ...] = (), rearm: bool = True,
     ) -> AgentResult:
         self._safety_state = "ready"
         self._safety_reason = ""
@@ -154,7 +163,7 @@ class FreefallAgent:
         keep_coach_annotations = False
         try:
             if mode == "coach":
-                result = await self._run_coach_loop(goal, initial)
+                result = await self._run_coach_loop(goal, initial, conversation)
                 keep_coach_annotations = (
                     not self.config.follow
                     and self.on_coach_wait is None
@@ -162,6 +171,10 @@ class FreefallAgent:
                     and self._safety_state != "stopped"
                 )
                 return result
+            if rearm:
+                await self.client.resume()
+            elif (await self.client.safety_status()).state != "ready":
+                return AgentResult("stopped", "run", 0, "Control paused.")
             return await self._run_autonomous_loop(goal)
         finally:
             watcher.cancel()
@@ -312,7 +325,9 @@ class FreefallAgent:
     # Coach Mode (Zero Clicks / Live Visual Guidance)
     # ------------------------------------------------------------------
 
-    async def _run_coach_loop(self, goal: str, initial: Context | None) -> AgentResult:
+    async def _run_coach_loop(
+        self, goal: str, initial: Context | None, conversation: tuple[tuple[str, str], ...]
+    ) -> AgentResult:
         if initial is None:
             await self.client.resume()
         elif (await self.client.safety_status()).state == "stopped":
@@ -343,6 +358,7 @@ class FreefallAgent:
                 history=tuple(history[-self.config.history_window :]),
                 stall_count=0,
                 voice=initial is not None,
+                conversation=conversation,
             )
             await self._notify_status(f"Thinking ({self.brain.model_id})...")
             turn = await self.brain.plan(obs)
@@ -461,7 +477,6 @@ class FreefallAgent:
     # ------------------------------------------------------------------
 
     async def _run_autonomous_loop(self, goal: str) -> AgentResult:
-        await self.client.resume()
         await self.client.set_overlay_mode("active")
         history: list[StepRecord] = []
 

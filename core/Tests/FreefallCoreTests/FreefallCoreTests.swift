@@ -356,3 +356,15 @@ struct UDSIntegrationTests {
         #expect(unknownURL == nil)
     }
 }
+
+@Suite("Voice approvals")
+struct VoiceApprovalTests {
+    @Test("A fresh two-shift chord must be released for each approval")
+    func freshChord() {
+        var approval = VoiceApproval()
+        let keys = [(true,true), (false,false), (true,false), (false,false),
+                    (true,true), (false,true), (false,false), (false,false)]
+        let results = keys.map { approval.update(left: $0.0, right: $0.1) }
+        #expect(results == [false, false, false, false, false, false, true, false])
+    }
+}

@@ -4,23 +4,48 @@ import os
 /// Copy the first hardware channel into a bounded mailbox. Never send socket
 /// traffic, run inference or hop to MainActor from the audio callback.
 private final class MicrophoneBuffer: Sendable {
-    private let bytes = OSAllocatedUnfairLock(initialState: Data())
+    struct Batch: Sendable {
+        var bytes = Data()
+        var endTime: Double?
+    }
+    private struct Storage {
+        var bytes = [UInt8](repeating: 0, count: 768_000)
+        var count = 0
+        var endTime: Double?
+    }
+    private let bufferLock = OSAllocatedUnfairLock(initialState: Storage())
 
-    func install(on input: AVAudioInputNode, format: AVAudioFormat) {
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [self] buffer, _ in
-            guard let channel = buffer.floatChannelData?[0] else { return }
-            let chunk = Data(bytes: channel, count: Int(buffer.frameLength) * 4)
-            bytes.withLock { data in
-                data.append(chunk)
-                if data.count > 768_000 { data.removeFirst(data.count - 768_000) }
+    func install(on input: AVAudioInputNode, format: AVAudioFormat, engine: AVAudioEngine) {
+        // A tap can batch ~100 ms of input. Receive device-sized packets instead.
+        // The render thread must never wait for a read or allocate a new Data.
+        let rate = format.sampleRate
+        let sink = AVAudioSinkNode { [self] timestamp, frames, buffers in
+            let channel = buffers.pointee.mBuffers
+            guard let source = channel.mData else { return noErr }
+            let size = Int(channel.mDataByteSize)
+            _ = bufferLock.withLockIfAvailableUnchecked { storage in
+                guard size <= storage.bytes.count else { return }
+                if storage.count + size > storage.bytes.count { storage.count = 0 }
+                let offset = storage.count
+                storage.bytes.withUnsafeMutableBytes { destination in
+                    destination.baseAddress!.advanced(by: offset).copyMemory(from: source, byteCount: size)
+                }
+                storage.count += size
+                storage.endTime = timestamp.pointee.mFlags.contains(.hostTimeValid)
+                    ? AVAudioTime.seconds(forHostTime: timestamp.pointee.mHostTime) + Double(frames) / rate
+                    : nil
             }
+            return noErr
         }
+        engine.attach(sink)
+        engine.connect(input, to: sink, format: format)
     }
 
-    func drain() -> Data {
-        bytes.withLock { data in
-            defer { data = Data() }
-            return data
+    func drain() -> Batch {
+        bufferLock.withLock { storage in
+            guard storage.count > 0 else { return Batch() }
+            defer { storage.count = 0 }
+            return Batch(bytes: Data(storage.bytes.prefix(storage.count)), endTime: storage.endTime)
         }
     }
 }
@@ -31,15 +56,24 @@ final class VoiceAudio {
     fileprivate let player = AVAudioPlayerNode()
     fileprivate let output = AVAudioFormat(standardFormatWithSampleRate: 24000, channels: 1)!
     fileprivate let microphone = MicrophoneBuffer()
-    fileprivate let owner: Int
-    fileprivate var generation = 0
+    let owner: Int
+    var generation = 0
+    var confirming = false
+    var playing = false
     fileprivate let sampleRate: Double
     private var lastRestart: ContinuousClock.Instant?
     private var restartCount = 0
 
-    init(owner: Int) throws {
+    init(owner: Int, echoCancel: Bool) throws {
         self.owner = owner
         let input = engine.inputNode
+        if echoCancel {
+            do {
+                try input.setVoiceProcessingEnabled(true)
+            } catch {
+                throw RPCError(code: "ECHO_UNAVAILABLE", message: "Voice processing unavailable.")
+            }
+        }
         let format = input.outputFormat(forBus: 0)
         sampleRate = format.sampleRate
         guard format.sampleRate > 0, format.channelCount > 0,
@@ -48,8 +82,16 @@ final class VoiceAudio {
         }
         engine.attach(player)
         engine.connect(player, to: engine.mainMixerNode, format: output)
-        microphone.install(on: input, format: format)
-        try engine.start()
+        microphone.install(on: input, format: format, engine: engine)
+        do {
+            try engine.start()
+        } catch {
+            shutdown()
+            if echoCancel {
+                throw RPCError(code: "ECHO_UNAVAILABLE", message: "Audio route rejected voice processing.")
+            }
+            throw error
+        }
     }
 
     // Opening a Bluetooth mic can switch the output route, stopping the
@@ -62,6 +104,7 @@ final class VoiceAudio {
             restartCount += 1
             lastRestart = now
             player.stop()
+            playing = false
             generation += 1
             _ = microphone.drain()
             try? engine.start()
@@ -81,13 +124,12 @@ final class VoiceAudio {
     fileprivate func shutdown() {
         player.stop()
         engine.stop()
-        engine.inputNode.removeTap(onBus: 0)
     }
 }
 
 @MainActor
 final class VoiceSession {
-    private var active: VoiceAudio?
+    private(set) var active: VoiceAudio?
 
     func close(owner: Int? = nil) {
         guard let audio = active, owner == nil || owner == audio.owner else { return }
@@ -96,6 +138,7 @@ final class VoiceSession {
     }
 
     func handle(_ request: RPCRequest, owner: Int, core: CoreController) throws -> JSONValue {
+        if request.method == "voice.capabilities" { return .int(1) }
         if request.method == "voice.permission" { return .string(VoiceAudio.permission()) }
         if request.method == "voice.close" {
             close(owner: owner)
@@ -109,7 +152,7 @@ final class VoiceSession {
                   core.isConnected(owner) else {
                 throw RPCError(code: "AUDIO", message: "Microphone unavailable or busy.")
             }
-            let audio = try VoiceAudio(owner: owner)
+            let audio = try VoiceAudio(owner: owner, echoCancel: request.params?.bool("echoCancel") == true)
             active = audio
             return .double(audio.sampleRate)
         }
@@ -119,10 +162,21 @@ final class VoiceSession {
         switch request.method {
         case "voice.read":
             try audio.ensureRunning()
-            return .string(audio.microphone.drain().base64EncodedString())
+            let batch = audio.microphone.drain()
+            let pcm = JSONValue.string(batch.bytes.base64EncodedString())
+            if request.params?.bool("timed") == true {
+                let now = AVAudioTime.seconds(forHostTime: mach_absolute_time())
+                return .object(["pcm": pcm, "age": batch.endTime.map { .double(now - $0) } ?? .null])
+            }
+            return pcm
         case "voice.interrupt":
+            let playing = audio.playing
             audio.generation += 1
+            audio.playing = false
             audio.player.stop()
+            if request.params?.bool("timed") == true {
+                return .object(["generation": .int(audio.generation), "playing": .bool(playing)])
+            }
             return .int(audio.generation)
         case "voice.play":
             try audio.ensureRunning()
@@ -136,7 +190,13 @@ final class VoiceSession {
             }
             buffer.frameLength = buffer.frameCapacity
             data.copyBytes(to: UnsafeMutableRawBufferPointer(start: channel, count: data.count))
-            audio.player.scheduleBuffer(buffer)
+            let generation = audio.generation
+            audio.playing = true
+            audio.player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak audio] _ in
+                Task { @MainActor in
+                    if audio?.generation == generation { audio?.playing = false }
+                }
+            }
             audio.player.play()
             return .bool(true)
         default:

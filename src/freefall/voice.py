@@ -1,10 +1,12 @@
-"""Local, coach-only voice. Swift owns both devices. Audio inference stays on CPU."""
+"""Local voice coaching and explicitly approved control. Swift owns both devices. Audio inference stays on CPU."""
 
 import asyncio
 import base64
+import re
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -66,12 +68,74 @@ class Speech:
         return base64.b64encode(samples.astype("<f4").tobytes()).decode("ascii")
 
 
+@dataclass(frozen=True)
+class VoiceOptions:
+    control: bool = False
+    echo_cancel: bool = False
+    metrics: bool = False
+
+
+class Metrics:
+    """Bounded timing samples only. No recordings, prompts or model text."""
+
+    def __init__(self):
+        self.values = {}
+
+    def record(self, name, seconds):
+        if seconds < 0:
+            return
+        samples = self.values.setdefault(name, deque(maxlen=100))
+        samples.append(seconds * 1000)
+        p50, p95 = np.percentile(samples, [50, 95])
+        print(f"{name} {samples[-1]:.1f} ms  p50 {p50:.1f}  p95 {p95:.1f}  n={len(samples)}")
+
+
+class PlaybackReference:
+    """Remove strongly correlated copies of recent playback before Silero.
+
+    Native voice processing handles room acoustics on compatible devices.
+    This inexpensive second line of defense models a single delayed copy.
+    """
+
+    def __init__(self, pcm: str, started: float):
+        import soxr
+
+        samples = np.frombuffer(base64.b64decode(pcm), dtype="<f4")
+        self.audio = soxr.resample(samples, 24000, 16000)
+        self.started = started
+
+    def filter(self, frame, now):
+        # Search a bounded range for output delay, hardware buffering and echo.
+        position = int((now - self.started) * 16000)
+        window = self.audio[max(0, position - 16000):max(0, position + 1600)]
+        energy = frame @ frame
+        if len(window) < WINDOW or energy < 1e-7:
+            return frame
+        sums = np.cumsum(np.r_[0., window * window], dtype=np.float64)
+        power = sums[WINDOW:] - sums[:-WINDOW]
+        dots = np.correlate(window, frame, mode="valid")
+        scores = dots ** 2 / (energy * power + 1e-12)
+        index = int(scores.argmax())
+        if scores[index] < 0.55 or power[index] < 1e-7:
+            return frame
+        gain = float(dots[index] / power[index])
+        return frame - gain * window[index:index + WINDOW]
+
+
 class VoiceLoop:
-    def __init__(self, agent: FreefallAgent, speech: Speech, worker: ThreadPoolExecutor):
+    def __init__(
+        self, agent: FreefallAgent, speech: Speech, worker: ThreadPoolExecutor,
+        options: VoiceOptions = VoiceOptions(),
+    ):
         self.agent = agent
         self.client = agent.client
         self.speech = speech
         self.worker = worker
+        self.options = options
+        self.conversation = deque(maxlen=4)
+        self.reference = None
+        self.metrics = Metrics()
+        self.controlling = False
         self.preroll = deque(maxlen=5)
         self.frames = []
         self.silence = 0
@@ -84,27 +148,111 @@ class VoiceLoop:
         for task in tasks:
             task.cancel()
         if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            # Cancellation alone cannot revoke a request already executing in Swift.
+            try:
+                if self.controlling:
+                    await self.client.stop(reason="voice_command_interrupted")
+            finally:
+                await asyncio.gather(*tasks, return_exceptions=True)
         self.reply = self.context = None
+
+    async def confirm(self, text, generation):
+        if generation != self.generation or not text.isprintable() or len(text) > 320:
+            return False
+        try:
+            accepted = await self.client.call(
+                "voice.confirm", {"generation": generation, "text": text}, timeout=14
+            )
+        except TimeoutError:
+            return False
+        return accepted is True and generation == self.generation
+
+    async def command(self, goal, generation):
+        if (await self.client.safety_status()).state != "ready":
+            return "Control is paused. Resume manually before giving a command."
+        if not await self.confirm(f"Run task: {goal}", generation):
+            return "Task cancelled."
+
+        async def approve_risk(action, decision):
+            detail = f"type {action.text!r}" if action.kind == "type" else action.summary()
+            reasons = " ".join(decision.reasons)
+            return await self.confirm(f"Allow {detail}? {reasons}", generation)
+
+        # Never put conversational history or an onset screenshot in the action plan.
+        runner = FreefallAgent(
+            self.client, self.agent.brain,
+            replace(self.agent.config, auto_approve=False, trace_dir=None),
+            on_confirm=approve_risk,
+        )
+        self.controlling = True
+        try:
+            result = await runner.run_voice_command(goal)
+        finally:
+            self.controlling = False
+        if result.status == "completed":
+            return result.summary
+        return "Task cancelled." if result.status == "declined" else "Task stopped."
 
     async def answer(self, samples, context, generation):
         loop = asyncio.get_running_loop()
+        start = time.monotonic()
         goal = await loop.run_in_executor(self.worker, self.speech.transcribe, samples)
-        if not goal:
+        if self.options.metrics:
+            self.metrics.record("Whisper", time.monotonic() - start)
+        if not goal or generation != self.generation:
             return
-        result = await self.agent.coach_prefetched(goal, await context)
-        if result.status == "completed" and result.summary and generation == self.generation:
-            pcm = await loop.run_in_executor(self.worker, self.speech.synthesize, result.summary)
-            await self.client.call("voice.play", {"generation": generation, "pcm": pcm})
 
-    async def feed(self, frame, voiced):
+        command = None
+        if self.options.control:
+            command = re.fullmatch(r"computer[,.:!?]?\s+please[,.:!?]?\s+(.+)", goal, re.I)
+        reset = goal.lower().rstrip(".!?") == "forget conversation"
+        if reset:
+            self.conversation.clear()
+            answer = "Conversation cleared."
+        elif command:
+            await context  # settle any outstanding AX request before fresh action grounding
+            task = command.group(1).strip()
+            if re.fullmatch(r"(open|launch|scroll|press) .+\.", task, re.I):
+                task = task[:-1]
+            answer = await self.command(task, generation)
+        else:
+            result = await self.agent.coach_prefetched(goal, await context, tuple(self.conversation))
+            if result.status != "completed":
+                return
+            answer = result.summary
+        if not answer or generation != self.generation:
+            return
+        pcm = await loop.run_in_executor(self.worker, self.speech.synthesize, answer)
+        if self.options.echo_cancel:
+            self.reference = PlaybackReference(pcm, time.monotonic())
+        accepted = await self.client.call("voice.play", {"generation": generation, "pcm": pcm})
+        if accepted and not command and not reset and generation == self.generation:
+            self.conversation.append((goal[:300], answer[:300]))
+        if self.options.metrics and accepted:
+            self.metrics.record("Endpoint to playback queued", time.monotonic() - start)
+
+    async def feed(self, frame, voiced, captured=None):
         if not self.frames:
             if not voiced:
                 self.preroll.append(frame)
                 return
+            if self.controlling:
+                await self.cancel()
+                return
+            # Cancel pending approval before yielding to the interrupt RPC. A
+            # simultaneous approval must not start a command after speech onset.
+            if self.reply is not None and not self.reply.done():
+                self.reply.cancel()
             start = time.monotonic()
-            self.generation = await self.client.call("voice.interrupt")
-            print(f"VAD to interrupt acknowledgement: {(time.monotonic() - start)*1000:.1f} ms")
+            if self.options.metrics:
+                status = await self.client.call("voice.interrupt", {"timed": True})
+                self.generation = status["generation"]
+                now = time.monotonic()
+                self.metrics.record("Interrupt RPC", now - start)
+                if status["playing"] and captured is not None:
+                    self.metrics.record("First voiced frame to interrupt ACK", now - captured)
+            else:
+                self.generation = await self.client.call("voice.interrupt")
             await self.cancel()
             self.silence = 0
 
@@ -128,7 +276,14 @@ class VoiceLoop:
             for task in (self.reply, self.context):
                 if task and task.done():
                     task.result()
-            encoded = await self.client.call("voice.read")
+            end = None
+            if self.options.metrics:
+                batch = await self.client.call("voice.read", {"timed": True})
+                encoded = batch["pcm"]
+                if batch["age"] is not None:
+                    end = time.monotonic() - batch["age"]
+            else:
+                encoded = await self.client.call("voice.read")
             if not encoded:
                 await asyncio.sleep(0.01)
                 continue
@@ -136,10 +291,39 @@ class VoiceLoop:
             pending = np.concatenate((pending, resampler.resample_chunk(chunk)))
             while len(pending) >= WINDOW:
                 frame, pending = pending[:WINDOW], pending[WINDOW:]
-                await self.feed(frame, await asyncio.to_thread(vad, frame))
+                captured = None
+                if end is not None:
+                    captured = end - (len(pending) + WINDOW + resampler.delay()) / 16000
+                if self.reference is not None:
+                    now = time.monotonic()
+                    if now - self.reference.started > len(self.reference.audio) / 16000 + 1:
+                        self.reference = None
+                    else:
+                        frame = self.reference.filter(frame, now)
+                await self.feed(frame, await asyncio.to_thread(vad, frame), captured)
 
 
-async def listen_with_recovery(agent, speech, worker, vad, rate):
+async def open_audio(client, options):
+    if not options.echo_cancel and not options.control and not options.metrics:
+        return await client.call("voice.open")
+    try:
+        version = await client.call("voice.capabilities")
+    except FreefallRPCError as exc:
+        if exc.code != "UNKNOWN_METHOD":
+            raise
+        version = None
+    if version != 1:
+        raise FreefallError("Rebuild and restart freefall-core for the new voice options.")
+    try:
+        return await client.call("voice.open", {"echoCancel": options.echo_cancel})
+    except FreefallRPCError as exc:
+        if not options.echo_cancel or exc.code != "ECHO_UNAVAILABLE":
+            raise
+        print("Native voice processing unavailable. Using CPU echo suppression. Headphones recommended.")
+        return await client.call("voice.open")
+
+
+async def listen_with_recovery(agent, speech, worker, vad, rate, options=VoiceOptions()):
     """Reopen the native graph after a device stop, never after a safety stop."""
     client = agent.client
     delays = (0.25, 0.5, 1.0)
@@ -147,7 +331,7 @@ async def listen_with_recovery(agent, speech, worker, vad, rate):
     while True:
         # Each device can have a different rate. Discard pending samples, VAD
         # history and old reply tasks before processing the replacement stream.
-        session = VoiceLoop(agent, speech, worker)
+        session = VoiceLoop(agent, speech, worker, options)
         started = time.monotonic()
         try:
             await session.listen(rate, vad)
@@ -175,7 +359,7 @@ async def listen_with_recovery(agent, speech, worker, vad, rate):
             attempts += 1
             try:
                 # Swift checks ownership, microphone permission and hard Stop.
-                rate = await client.call("voice.open")
+                rate = await open_audio(client, options)
                 break
             except FreefallRPCError as exc:
                 if exc.code != "AUDIO" or exc.message != "No compatible microphone.":
@@ -183,7 +367,7 @@ async def listen_with_recovery(agent, speech, worker, vad, rate):
         print(f"Listening again at {rate:g} Hz. Please repeat your question.")
 
 
-async def run_voice(agent: FreefallAgent, directory: Path, request_mic: bool):
+async def run_voice(agent: FreefallAgent, directory: Path, request_mic: bool, options=VoiceOptions()):
     client = agent.client
     permission = await client.call("voice.permission")
     if permission == "undetermined" and request_mic:
@@ -209,11 +393,13 @@ async def run_voice(agent: FreefallAgent, directory: Path, request_mic: bool):
     worker = ThreadPoolExecutor(max_workers=1)
     opened = False
     try:
-        rate = await client.call("voice.open")
+        rate = await open_audio(client, options)
         opened = True
         await agent.configure_capture()
+        if options.control:
+            print("Control enabled. Say Computer, please followed by a task. Check the HUD before approving.")
         print("Listening for coaching questions. Double Esc or Ctrl+C to stop.")
-        await listen_with_recovery(agent, speech, worker, vad, rate)
+        await listen_with_recovery(agent, speech, worker, vad, rate, options)
     finally:
         worker.shutdown(wait=False, cancel_futures=True)
         try:

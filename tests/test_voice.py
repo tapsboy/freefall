@@ -12,7 +12,8 @@ from freefall.agent import AgentConfig, FreefallAgent
 from freefall.brain import MockBrain, PlanTurn
 from freefall.client import FreefallClient
 from freefall.protocol import FreefallError, FreefallRPCError
-from freefall.voice import END_SILENCE, WINDOW, VoiceLoop, listen_with_recovery, run_voice
+from freefall.voice import (END_SILENCE, WINDOW, PlaybackReference, VoiceLoop, VoiceOptions,
+                            listen_with_recovery, open_audio, run_voice)
 
 
 @pytest.fixture
@@ -178,3 +179,174 @@ async def test_recovery_bounded_when_engine_keeps_stopping(session, monkeypatch)
     with pytest.raises(FreefallError, match="did not stabilize"):
         await listen_with_recovery(session.agent, session.speech, session.worker, Mock(), 48000)
     assert session.client.call.await_count == 7
+
+
+async def utterance(session, text):
+    session.speech.transcribe.return_value = text
+    await frames(session, 10)
+    await frames(session, END_SILENCE, False)
+    await session.reply
+
+
+async def test_followups_are_bounded_and_can_be_forgotten(session):
+    session.client.call.side_effect = None
+    session.client.call.return_value = True
+    for i in range(6):
+        await utterance(session, f"Question {i}")
+    last = session.agent.brain.observations[-1]
+    assert [q for q, _ in last.conversation] == [f"Question {i}" for i in range(1, 5)]
+    await utterance(session, "Forget conversation.")
+    assert not session.conversation
+    assert len(session.agent.brain.observations) == 6
+
+
+async def test_control_opt_in_and_explicit_prefix_required(session):
+    session.client.safety_status.return_value.state = "ready"
+    session.client.call.side_effect = [1, True, 2, True]
+    await utterance(session, "Computer, please open Notes.")
+    session.options = VoiceOptions(control=True)
+    await utterance(session, "Computer open Notes.")
+    assert len(session.agent.brain.observations) == 2
+    session.client.open_app.assert_not_awaited()
+
+
+@pytest.mark.parametrize("state,approved", [("ready", True), ("ready", False), ("yielded", False)])
+async def test_voice_command_uses_safety_and_physical_confirmation(session, state, approved):
+    session.options = VoiceOptions(control=True)
+    session.client.safety_status.return_value.state = state
+    session.client.call.side_effect = [1, approved, True] if state == "ready" else [1, True]
+    await utterance(session, "Computer, please open Notes.")
+    if approved:
+        session.client.open_app.assert_awaited_once_with("Notes")
+    else:
+        session.client.open_app.assert_not_awaited()
+    if state == "ready":
+        session.client.call.assert_any_await(
+            "voice.confirm", {"generation": 1, "text": "Run task: open Notes"}, timeout=14
+        )
+    session.client.resume.assert_not_awaited()
+    assert not session.conversation
+
+
+async def test_voice_risky_action_requires_separate_approval(session):
+    session.options = VoiceOptions(control=True)
+    session.client.safety_status.return_value.state = "ready"
+    session.client.ax_snapshot.return_value = SimpleNamespace(
+        app_name="iTerm2", bundle_id="com.googlecode.iterm2", elements=()
+    )
+    session.client.call.side_effect = [1, True, False, True]
+    await utterance(session, "Computer, please type sudo example")
+    confirmations = [c.args[1]["text"] for c in session.client.call.await_args_list
+                     if c.args[0] == "voice.confirm"]
+    assert len(confirmations) == 2 and "privilege escalation" in confirmations[1]
+    session.client.type_text.assert_not_awaited()
+    session.client.resume.assert_not_awaited()
+
+
+async def test_barge_in_stops_active_execution(session):
+    session.options = VoiceOptions(control=True)
+    session.client.safety_status.return_value.state = "ready"
+    session.client.call.side_effect = [1, True]
+    entered = asyncio.Event()
+
+    async def pending(_):
+        entered.set()
+        await asyncio.Event().wait()
+
+    session.client.open_app.side_effect = pending
+    session.speech.transcribe.return_value = "Computer, please open Notes."
+    await frames(session, 10)
+    await frames(session, END_SILENCE, False)
+    await asyncio.wait_for(entered.wait(), 1)
+    await frames(session, 1)
+    session.client.stop.assert_awaited_once_with(reason="voice_command_interrupted")
+    session.client.resume.assert_not_awaited()
+    assert session.reply is None
+
+
+async def test_timing_counts_only_actual_interruptions(session):
+    import time
+
+    session.options = VoiceOptions(metrics=True)
+    session.client.call.side_effect = [{"generation": 2, "playing": True}]
+    await session.feed(np.zeros(WINDOW), True, time.monotonic() - .06)
+    assert session.metrics.values["First voiced frame to interrupt ACK"][0] >= 60
+    assert session.generation == 2
+
+
+async def test_native_echo_fallback_only_for_unsupported_device(session):
+    session.client.call.side_effect = [1, FreefallRPCError("ECHO_UNAVAILABLE", "unsupported"), 16000]
+    assert await open_audio(session.client, VoiceOptions(echo_cancel=True)) == 16000
+    session.client.call.side_effect = [1, FreefallRPCError("STOPPED", "stop")]
+    with pytest.raises(FreefallRPCError, match="STOPPED"):
+        await open_audio(session.client, VoiceOptions(echo_cancel=True))
+
+
+def test_echo_suppresses_delayed_copy_and_keeps_unrelated_audio():
+    import base64
+
+    soxr = pytest.importorskip("soxr")
+    rng = np.random.default_rng(3)
+    samples = rng.normal(0, .1, 24000).astype("float32")
+    ref = PlaybackReference(base64.b64encode(samples).decode(), 0.)
+    echo = soxr.resample(samples, 24000, 16000)[3000:3000 + WINDOW] * .3
+    other = rng.normal(0, .1, WINDOW).astype("float32")
+    assert np.max(np.abs(ref.filter(echo, .39))) < 1e-5
+    np.testing.assert_array_equal(ref.filter(other, .39), other)
+
+
+async def test_barge_in_during_approval_never_starts_the_task(session):
+    session.options = VoiceOptions(control=True)
+    session.client.safety_status.return_value.state = "ready"
+    waiting = asyncio.Event()
+
+    async def respond(method, *args, **kwargs):
+        if method == "voice.confirm":
+            waiting.set()
+            await asyncio.Event().wait()
+        return 1
+
+    session.client.call.side_effect = respond
+    session.speech.transcribe.return_value = "Computer, please open Notes."
+    await frames(session, 10)
+    await frames(session, END_SILENCE, False)
+    await asyncio.wait_for(waiting.wait(), 1)
+    await frames(session, 1)
+    session.client.open_app.assert_not_awaited()
+    session.client.resume.assert_not_awaited()
+    session.client.stop.assert_not_awaited()
+
+
+async def test_generation_mismatch_cannot_seed_history(session):
+    session.client.call.side_effect = [1, False]
+    await utterance(session, "Which menu?")
+    assert not session.conversation
+
+
+async def test_model_command_uses_fresh_observation_and_separate_guardrail(session):
+    from freefall.brain import Action
+
+    session.options = VoiceOptions(control=True)
+    session.client.safety_status.return_value.state = "ready"
+    session.client.call.side_effect = [1, True, False, True]
+    session.conversation.append(("Old question", "Old suggestion"))
+    session.agent.brain = MockBrain([PlanTurn(
+        explanation="Needs review", risk="confirm", actions=(Action(kind="key", key="return"),)
+    )])
+    await utterance(session, "Computer, please finish this task.")
+    obs, = session.agent.brain.observations
+    assert obs.mode == "run" and not obs.voice and not obs.conversation
+    assert session.client.snapshot.await_count == 2
+    assert [c.args[0] for c in session.client.call.await_args_list].count("voice.confirm") == 2
+    session.client.press_key.assert_not_awaited()
+    session.client.resume.assert_not_awaited()
+
+
+async def test_expired_confirmation_fails_closed(session):
+    session.options = VoiceOptions(control=True)
+    session.client.safety_status.return_value.state = "ready"
+    session.client.call.side_effect = [1, TimeoutError(), True]
+    await utterance(session, "Computer, please open Notes.")
+    session.client.open_app.assert_not_awaited()
+    session.client.resume.assert_not_awaited()
+    session.speech.synthesize.assert_called_once_with("Task cancelled.")

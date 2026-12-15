@@ -8,7 +8,7 @@
   <strong>A local-first, open-weights real-time desktop agent for macOS (Apple Silicon), inspired by OpenAI Skydive.</strong>
 </p>
 
-> **Project Status:** Phase 2 complete (`mlx-vlm` Brain, `coach` & `run` modes, 3-layer guardrails, and zero-VLM fast-path). Phase 3 voice coaching is in preview. Docs and diagrams evolve as each phase ships.
+> **Project Status:** Phase 2 complete (`mlx-vlm` Brain, `coach` & `run` modes, 3-layer guardrails, and zero-VLM fast-path). Phase 3 conversational coaching and opt-in voice control are in preview. Docs and diagrams evolve as each phase ships.
 
 ---
 
@@ -108,6 +108,7 @@ freefall/
 │   │   │   ├── AppLauncher.swift    # Native NSWorkspace + AX window raise/unminimize (app.open)
 │   │   │   ├── Input.swift          # Tagged CGEvent injector (0x46524545) + CGEventTap
 │   │   │   ├── Overlay.swift        # Transparent click-through NSWindow HUD & annotations
+│   │   │   ├── VoiceApproval.swift  # Physical confirmation of voice tasks and risky actions
 │   │   │   ├── VoiceAudio.swift     # Connection-owned microphone and interruptible playback
 │   │   │   ├── Server.swift         # Dependency-free Unix Domain Socket JSON-RPC server
 │   │   │   └── CoreController.swift # RPC method router & safety transition coordinator
@@ -171,7 +172,7 @@ uv run pytest -v
 
 ### Try voice coaching (Phase 3 preview)
 
-Use headphones. The microphone stays active during replies and speaker echo can interrupt them. This preview answers English questions and draws coach annotations. It cannot click, type, approve actions or resume a stopped session.
+Start with headphones. The microphone stays active during replies. By default, voice answers English questions and draws coach annotations without controlling your Mac. Desktop control requires an explicit flag and physical approval.
 
 Run the following once for the optional CPU dependencies and local speech weights (about 410 MiB). The fast vision profile also needs its usual first-run model download.
 
@@ -203,8 +204,40 @@ Ask “Where is the file menu?” and start another question mid-reply. Check th
 
 * If the audio engine stops, Swift tries to restart it in place. If the input rate changes or restart fails, voice can reopen the devices up to three times. Wait for “Listening again” and repeat your question. If it keeps stopping, check both devices in System Settings → Sound and try the built-in microphone.
 * Use `--models PATH` for a different speech directory. Repeat `--exclude BUNDLE_ID` to set screenshot exclusions. Screenshot exclusions do not redact AX data. Audio and transcripts stay in memory. No voice traces are written.
-* Swift pulls in microphone samples and plays replies. Python resamples to 16 kHz and runs Silero on 32 ms windows. It starts screenshot and AX capture around window seven (224 ms of audio), ends a turn after 448 ms of silence or 20 seconds, then runs Whisper → fast coach → Kokoro. A long question can outlast the screen state captured near onset.
-* The printed latency measures VAD decision to Swift interrupt acknowledgement. To check the **under 200 ms target**, measure speech onset to audible cutoff independently across repeated interruptions. Input buffering, VAD and device output add latency. In-flight model work may finish after cancellation and delay the next reply.
+* Swift pulls in microphone samples and plays replies. Python resamples to 16 kHz and runs Silero on 32 ms windows. It starts screenshot and AX capture around window seven (224 ms of audio), ends a turn after 448 ms of silence or 20 seconds, then runs Whisper → agent → Kokoro. A long question can outlast the screen state captured near onset.
+
+#### Conversation and echo
+
+Ask a follow-up such as “What keyboard shortcut does that?” The coach keeps up to four question and answer pairs in memory, capped at 300 characters per side. Answers enter history when queued, so the coach may remember a reply you interrupted. Say **“Forget conversation”** to clear history. Exiting or fully reopening the audio device also clears it. Use `--profile balanced` to try a larger vision model.
+
+For speakers, try `uv run freefall voice --echo-cancel --metrics`. Swift requests native voice processing. Python also subtracts strongly correlated, delayed copies of Kokoro audio before VAD. If the current audio route rejects native processing, the CLI reports the fallback and uses CPU suppression alone. Room reflections, distortion and simultaneous speech can still cause missed or false interruptions. Headphones remain the most reliable option.
+
+#### Optional desktop control
+
+Run `uv run freefall voice --control` in a **ready** session, then say **“Computer, please open Notes.”** Other questions stay in coach mode. The prefix is an explicit routing cue. Anyone nearby or audio from a speaker could trigger a proposal.
+
+1. Check the full task in the HUD. To approve, press **both Shift keys together**, hold briefly, then release both within 12 seconds. Moving the mouse enough to yield, clicking, changing foreground apps or waiting cancels the proposal. Double Esc hard-stops the session.
+2. The task uses the existing fast path or autonomous agent. It takes fresh observations for planning and does not inherit the coaching conversation. The initial approval authorizes the whole task. Model risk flags, destructive AX labels and terminal command checks each trigger an additional HUD review when applicable. Never approve an unexpected task. The model and checks can miss risks.
+3. Speaking while the initial proposal is pending cancels it. New speech during autonomous execution triggers hard Stop, including during a risky step review. Actions that already happened cannot be undone. Mouse takeover stays latched. Only use `uv run freefall safety resume` manually when ready to rearm.
+
+For a live check, use a disposable document. Let one proposal expire, approve another and verify the actual result. Check that mouse takeover blocks the next command and double Esc stops playback and input. Do not test destructive actions on real data.
+
+#### Measuring the voice loop
+
+`--metrics` prints rolling p50 and p95 timings for up to 100 samples per stage without printing transcripts. The interruption estimate runs from the first **Silero-positive frame** to the Swift acknowledgement while audio was queued. This omits any earlier undetected speech and physical output delay. To check the **under 200 ms audible target**, measure actual speech onset to audible cutoff separately. In-flight inference may finish after cancellation.
+
+```bash
+# Synthetic speech, no devices needed
+uv run --extra voice python benchmarks/voice.py
+uv run --extra voice python benchmarks/voice.py --short-prefix
+# Optionally compare a second local CTranslate2 English Whisper directory
+uv run --extra voice python benchmarks/voice.py --compare /path/to/whisper-base.en
+
+# With an authorized, idle daemon and no other voice session
+uv run --extra voice python benchmarks/interrupt.py
+```
+
+The interruption benchmark opens the microphone and queues digital silence. It discards microphone content and uses packet sizes and timestamps to pace synthetic clips through Silero. See [measurement notes](benchmarks/README.md) for results and limitations.
 
 ### Verify typing in Apple Notes
 
@@ -233,7 +266,9 @@ Every phase is scoped to leave `freefall` as a working, demoable tool:
   * **Autonomous Mode** (`freefall run "..."`): full perceive → ground → guardrail → act → verify loop with live Yield/Stop handling.
 * [ ] **Phase 3 — Full-Duplex Voice & Barge-In (`freefall voice`)**
   * [x] CPU Silero + Whisper → coach → Kokoro with onset prefetch and interruptible playback.
-  * [ ] Measure audible barge-in latency against the 200 ms target and evaluate echo handling.
+  * [x] In-memory follow-ups, native and CPU echo handling, device recovery, timing metrics and synthetic benchmarks.
+  * [x] Opt-in desktop commands with physical HUD confirmation and existing action guardrails.
+  * [ ] Verify live acoustic cutoff, speaker echo and physical command approvals across devices.
 * [ ] **Phase 4 — Open-Source Polish & Benchmarks**
   * Permission setup & local code-signing guide, privacy app-exclusion presets, model benchmarks on Apple Silicon, and recorded demos.
 * [ ] **Phase 5 — Landing Page**

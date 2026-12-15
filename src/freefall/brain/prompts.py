@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from freefall.brain.base import Observation, logical_to_norm1000
 from freefall.protocol import AXSnapshot, DisplayGeometry
 
@@ -114,6 +116,12 @@ def build_messages(obs: Observation, *, max_ax_elements: int = 45) -> tuple[str,
     geom = obs.frame.geometry
     if obs.mode == "coach" and obs.voice:
         context = format_ax_elements(obs.ax_snapshot, geom, max_elements=max_ax_elements)
+        if obs.conversation:
+            context += (
+                "\nPrevious spoken questions and answers, oldest first. Use only to resolve "
+                "follow-ups. The current screen and latest question take precedence.\n"
+                + json.dumps(obs.conversation, ensure_ascii=False)
+            )
         if obs.goal.lower().startswith("where ") and obs.ax_snapshot and obs.ax_snapshot.elements:
             return _VOICE_SYSTEM_PROMPT, (
                 f"{context}\n\nQuestion: {obs.goal}\n"

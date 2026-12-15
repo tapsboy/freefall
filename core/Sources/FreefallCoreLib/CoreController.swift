@@ -130,6 +130,9 @@ public final class CoreController: @unchecked Sendable {
 
         do {
             switch request.method {
+            case "voice.confirm":
+                let approved = await voice.confirm(request, owner: context.clientID, core: self)
+                return .success(id: request.id, result: .bool(approved))
             case "voice.request_permission":
                 let granted = await AVCaptureDevice.requestAccess(for: .audio)
                 return .success(id: request.id, result: .bool(granted))
