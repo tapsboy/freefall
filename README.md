@@ -230,7 +230,7 @@ uv run freefall safety resume && uv run freefall voice --control --echo-cancel -
 
 #### Debugging a spoken request
 
-Use `uv run freefall voice --control --show-transcript` to print recognized speech, the route and queued replies. Say “Computer, please open Safari” without a long pause. `You [control]` means Freefall recognized the command format. Check the HUD for approval. `[repeat]` asks for a complete command, `[coach]` gives guidance, and `[reset]` clears conversation memory.
+Use `uv run freefall voice --control --show-transcript` to print recognized speech, the route and queued replies. Say “Computer, please open Safari” without a long pause. `You [control]` means Freefall recognized the command format. Wait for `[approval]` and check the task at the top center of your main display. Stay silent while pressing and releasing both Shift keys. Reading the transcript aloud cancels the pending approval. A command embedded in a longer utterance triggers a retry. There is no approval button. `[repeat]` asks for a complete command, `[help]` explains how to approve a Freefall command, `[coach]` gives guidance, and `[reset]` clears conversation memory.
 
 This is opt-in. Terminal scrollback, shell redirection and subsequent screenshots may expose the displayed text. “Forget conversation” does not clear scrollback. Freefall does not create a transcript file.
 

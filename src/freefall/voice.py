@@ -78,7 +78,7 @@ class VoiceOptions:
 
 # Never infer permission from a near match. An incomplete wake phrase or a
 # bare imperative can request a retry, but only both words can propose a task.
-_COMMAND = re.compile(r"computer[\s,.:!?–—-]+please[\s,.:!?–—-]+(\w.*)", re.I)
+_COMMAND = re.compile(r"\bcomputer[\s,.:!?–—-]+please[\s,.:!?–—-]+(\w.*)", re.I)
 _PARTIAL = re.compile(
     r"(?:(?:computers?|(?:\w+[\s,.:!?–—-]+)?please)[\s,.:!?–—-]+)?"
     r"(?:open|launch|scroll|press|type|click)\b|^computers?\b[\s,.:!?–—-]*(?:please\b|$)",
@@ -91,13 +91,19 @@ def voice_route(text: str, control: bool) -> tuple[str, str]:
     if text.lower().rstrip(".!?") == "forget conversation":
         return "reset", ""
     if control:
+        if re.search(r"\bfree\s?fall\b", text, re.I) and re.match(
+            r"(how|where|what|which)\b.*\b(approve|approval|confirm|confirmation)\b", text, re.I
+        ):
+            return "help", ""
         match = _COMMAND.fullmatch(text)
         if match:
             task = match.group(1).strip()
             if re.fullmatch(r"(open|launch|scroll|press) .+[.!?]", task, re.I):
                 task = task[:-1]
             return "control", task
-        if _PARTIAL.match(text):
+        # Reading "You [control] Computer, please ..." from the terminal
+        # must neither propose the embedded task nor send it to the coach.
+        if _PARTIAL.match(text) or _COMMAND.search(text):
             return "repeat", ""
     return "coach", text
 
@@ -198,6 +204,7 @@ class VoiceLoop:
         self.reference = None
         self.metrics = Metrics()
         self.controlling = False
+        self.awaiting_approval = False
         # Retain 320 ms before Silero fires to avoid clipping a quiet first word.
         self.preroll = deque(maxlen=10)
         self.frames = []
@@ -222,13 +229,23 @@ class VoiceLoop:
     async def confirm(self, text, generation):
         if generation != self.generation or not text.isprintable() or len(text) > 320:
             return False
+        print(
+            "[approval] Check the top center of your main display. If the task is correct, "
+            "press both Shift keys together and release within 12 seconds. Speech cancels.",
+            flush=True,
+        )
+        self.awaiting_approval = True
         try:
             accepted = await self.client.call(
                 "voice.confirm", {"generation": generation, "text": text}, timeout=14
             )
         except TimeoutError:
-            return False
-        return accepted is True and generation == self.generation
+            accepted = False
+        finally:
+            self.awaiting_approval = False
+        approved = accepted is True and generation == self.generation
+        print("[approval] Approved." if approved else "[approval] Cancelled or expired.", flush=True)
+        return approved
 
     async def command(self, goal, generation):
         if (await self.client.safety_status()).state != "ready":
@@ -275,8 +292,13 @@ class VoiceLoop:
         if route == "reset":
             self.conversation.clear()
             answer = "Conversation cleared."
+        elif route == "help":
+            answer = (
+                "There is no approval button. Repeat your command, then check the prompt at the "
+                "top center of your main display. If correct, press and release both Shift keys together."
+            )
         elif route == "repeat":
-            answer = "Please repeat the whole request in one breath, starting with Computer, please."
+            answer = "Please repeat just the command, starting with Computer, please. Then wait silently for the prompt."
         elif route == "control":
             await context  # settle any outstanding AX request before fresh action grounding
             answer = await self.command(task, generation)
@@ -303,6 +325,8 @@ class VoiceLoop:
             if not voiced:
                 self.preroll.append(frame)
                 return
+            if self.awaiting_approval:
+                print("[approval] Speech detected. Pending approval cancelled.", flush=True)
             if self.controlling:
                 await self.cancel()
                 return

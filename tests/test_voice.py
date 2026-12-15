@@ -419,3 +419,38 @@ async def test_paused_safari_command_is_discarded_on_resume(session):
     await utterance(session, "computer please open safari")
     session.client.open_app.assert_awaited_once_with("safari")
     session.client.resume.assert_not_awaited()
+
+
+async def test_reading_transcript_cancels_pending_approval_and_skips_coach(session, capsys):
+    session.options = VoiceOptions(control=True, show_transcript=True)
+    session.client.safety_status.return_value.state = "ready"
+    waiting = asyncio.Event()
+
+    async def respond(method, *args, **kwargs):
+        if method == "voice.confirm":
+            waiting.set()
+            await asyncio.Event().wait()
+        return 1
+
+    session.client.call.side_effect = respond
+    session.speech.transcribe.return_value = "Computer, please open safari."
+    await frames(session, 10)
+    await frames(session, END_SILENCE, False)
+    await asyncio.wait_for(waiting.wait(), 1)
+    assert "both Shift keys" in capsys.readouterr().out
+    await utterance(session, "You control computer, please open Safari.")
+    output = capsys.readouterr().out
+    assert "Pending approval cancelled" in output and "You [repeat]" in output
+    assert not session.agent.brain.observations
+    assert not session.conversation
+    session.client.open_app.assert_not_awaited()
+    assert [c.args[0] for c in session.client.call.await_args_list].count("voice.confirm") == 1
+
+
+async def test_freefall_approval_help_does_not_depend_on_hud_capture(session):
+    session.options = VoiceOptions(control=True)
+    await utterance(session, "How do I approve the Freefall command?")
+    answer = session.speech.synthesize.call_args.args[0]
+    assert "both Shift keys" in answer and "no approval button" in answer
+    assert not session.agent.brain.observations
+    session.client.open_app.assert_not_awaited()
