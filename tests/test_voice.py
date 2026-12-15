@@ -223,7 +223,7 @@ async def test_voice_command_uses_safety_and_physical_confirmation(session, stat
         session.client.open_app.assert_not_awaited()
     if state == "ready":
         session.client.call.assert_any_await(
-            "voice.confirm", {"generation": 1, "text": "Run task: open Notes"}, timeout=14
+            "voice.confirm", {"generation": 1, "text": "Run task: open Notes", "details": True}, timeout=14
         )
     session.client.resume.assert_not_awaited()
     assert not session.conversation
@@ -364,7 +364,7 @@ async def test_safari_voice_route_requires_hud_approval(session, text, capsys):
     session.client.call.side_effect = [1, False, True]
     await utterance(session, text)
     session.client.call.assert_any_await(
-        "voice.confirm", {"generation": 1, "text": "Run task: open Safari"}, timeout=14
+        "voice.confirm", {"generation": 1, "text": "Run task: open Safari", "details": True}, timeout=14
     )
     session.client.open_app.assert_not_awaited()
     assert not session.agent.brain.observations
@@ -454,3 +454,33 @@ async def test_freefall_approval_help_does_not_depend_on_hud_capture(session):
     assert "both Shift keys" in answer and "no approval button" in answer
     assert not session.agent.brain.observations
     session.client.open_app.assert_not_awaited()
+
+
+@pytest.mark.parametrize("result,success", [("approved", True), ("Only left Shift detected.", False)])
+def test_approval_check_is_standalone(monkeypatch, result, success):
+    from typer.testing import CliRunner
+    from freefall import cli
+
+    client = AsyncMock()
+    client.__aenter__.return_value = client
+    client.call.return_value = result
+    monkeypatch.setattr(cli, "FreefallClient", lambda **kwargs: client)
+    run = CliRunner().invoke(cli.app, ["voice", "--check-approval"])
+    assert run.exit_code == (0 if success else 1), run.output
+    assert ("No task ran." if success else result) in run.output
+    client.call.assert_awaited_once_with("voice.check_approval", timeout=14)
+    client.resume.assert_not_awaited()
+
+
+@pytest.mark.parametrize("result", ["approved", "Only left Shift detected.", 1])
+async def test_detailed_confirmation(session, result, capsys):
+    session.options = VoiceOptions(control=True)
+    session.client.safety_status.return_value.state = "ready"
+    session.client.call.side_effect = [1, result, True]
+    await utterance(session, "Computer, please open Safari.")
+    if result == "approved":
+        session.client.open_app.assert_awaited_once_with("Safari")
+    else:
+        session.client.open_app.assert_not_awaited()
+        if isinstance(result, str):
+            assert result in capsys.readouterr().out

@@ -216,9 +216,11 @@ For speakers, try `uv run freefall voice --echo-cancel --metrics`. Swift request
 
 Run `uv run freefall voice --control` in a **ready** session, then say **“Computer, please open Notes.”** If Freefall hears only a partial prefix or a bare command such as “open Safari”, it asks you to repeat the full request. Questions such as “How do I open Safari?” stay in coach mode. The prefix is an explicit routing cue. Anyone nearby or audio from a speaker could trigger a proposal.
 
-1. Check the full task in the HUD. To approve, press **both Shift keys together**, hold briefly, then release both within 12 seconds. Moving the mouse enough to yield, clicking, changing foreground apps or waiting cancels the proposal. Double Esc hard-stops the session.
+1. Check the full task in the HUD. To approve, hold **left Shift**, press **right Shift** while still holding left, then release both within 12 seconds. The HUD shows which key is held and when to release. Moving the mouse enough to yield, clicking, changing foreground apps or waiting cancels the proposal. Double Esc hard-stops the session.
 2. The task uses the existing fast path or autonomous agent. It takes fresh observations for planning and does not inherit the coaching conversation. The initial approval authorizes the whole task. Model risk flags, destructive AX labels and terminal command checks each trigger an additional HUD review when applicable. Never approve an unexpected task. The model and checks can miss risks.
 3. Speaking while the initial proposal is pending cancels it. New speech during autonomous execution triggers hard Stop, including during a risky step review. Actions that already happened cannot be undone. Mouse takeover stays latched. Only use `uv run freefall safety resume` manually when ready to rearm.
+
+To test the keys alone, stop voice and run `uv run freefall voice --check-approval` in a ready session. Wait for the test HUD, keep the mouse still and use the same gesture. The check opens no microphone, runs no task and grants no future approval. On timeout the terminal reports which Shift events arrived. After rebuilding Swift, restart the daemon from your permission-granted terminal with `uv run freefall daemon stop` followed by `uv run freefall doctor`.
 
 For a live check, use a disposable document. Let one proposal expire, approve another and verify the actual result. Check that mouse takeover blocks the next command and double Esc stops playback and input. Do not test destructive actions on real data.
 

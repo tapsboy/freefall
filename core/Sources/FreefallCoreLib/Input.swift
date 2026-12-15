@@ -52,6 +52,7 @@ public final class InputController: @unchecked Sendable {
     private struct TapState: @unchecked Sendable {
         var machine: TakeoverStateMachine
         var lastCursorLocation: CGPoint?
+        var approval: VoiceApproval?
         var tap: CFMachPort?
         var runLoopSource: CFRunLoopSource?
         var onTransition: (@Sendable (TakeoverTransition) -> Void)?
@@ -62,6 +63,19 @@ public final class InputController: @unchecked Sendable {
     public init(config: TakeoverConfig = TakeoverConfig()) {
         self.lock = OSAllocatedUnfairLock(initialState: TapState(machine: TakeoverStateMachine(config: config)))
     }
+
+    var pendingApproval: VoiceApproval? { lock.withLock { $0.approval } }
+
+    func beginApproval() -> Bool {
+        let held = CGEventSource.flagsState(.hidSystemState).contains(.maskShift)
+        return lock.withLock { state in
+            guard state.approval == nil, state.machine.state == .ready else { return false }
+            state.approval = VoiceApproval(shiftHeld: held, start: DispatchTime.now().uptimeNanoseconds)
+            return true
+        }
+    }
+
+    func endApproval() { lock.withLock { $0.approval = nil } }
 
     public var safetyState: SafetyState {
         lock.withLock { $0.machine.state }
@@ -105,6 +119,7 @@ public final class InputController: @unchecked Sendable {
             | (1 << CGEventType.rightMouseDown.rawValue)
             | (1 << CGEventType.otherMouseDown.rawValue)
             | (1 << CGEventType.keyDown.rawValue)
+            | (1 << CGEventType.flagsChanged.rawValue)
 
         let userInfo = Unmanaged.passUnretained(self).toOpaque()
 
@@ -155,6 +170,7 @@ public final class InputController: @unchecked Sendable {
         let (tapBox, sourceBox) = lock.withLock { state -> (UncheckedBox<CFMachPort>?, UncheckedBox<CFRunLoopSource>?) in
             let t = state.tap.map { UncheckedBox(value: $0) }
             let s = state.runLoopSource.map { UncheckedBox(value: $0) }
+            state.approval?.cancel()
             state.tap = nil
             state.runLoopSource = nil
             return (t, s)
@@ -183,6 +199,7 @@ public final class InputController: @unchecked Sendable {
     @discardableResult
     public func hardStop(reason: String = "manual_stop") -> TakeoverTransition {
         let (transition, callback) = lock.withLock { state -> (TakeoverTransition, (@Sendable (TakeoverTransition) -> Void)?) in
+            state.approval?.cancel()
             let t = state.machine.hardStop(reason: reason)
             return (t, state.onTransition)
         }
@@ -409,6 +426,7 @@ public final class InputController: @unchecked Sendable {
 
     private func handleTapEvent(type: CGEventType, event: CGEvent) {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            lock.withLock { $0.approval?.cancel() }
             let tapBox = lock.withLock { $0.tap.map { UncheckedBox(value: $0) } }
             if let tap = tapBox?.value {
                 CGEvent.tapEnable(tap: tap, enable: true)
@@ -419,6 +437,16 @@ public final class InputController: @unchecked Sendable {
         let userData = event.getIntegerValueField(.eventSourceUserData)
         // Always ignore our own synthetic events.
         guard userData != kFreefallEventUserData else { return }
+
+        if type == .flagsChanged {
+            let key = event.getIntegerValueField(.keyboardEventKeycode)
+            let flags = event.flags
+            let timestamp = event.timestamp
+            lock.withLock { state in
+                state.approval?.receive(key: key, flags: flags, timestamp: timestamp, userData: userData)
+            }
+            return
+        }
 
         // Extract primitive Sendable fields from CGEvent before entering the lock.
         let now = Date().timeIntervalSince1970
@@ -458,6 +486,7 @@ public final class InputController: @unchecked Sendable {
 
             guard let mappedEvent else { return (nil, nil) }
             let t = state.machine.process(mappedEvent)
+            if t != nil { state.approval?.cancel() }
             return (t, state.onTransition)
         }
 

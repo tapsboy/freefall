@@ -58,7 +58,6 @@ final class VoiceAudio {
     fileprivate let microphone = MicrophoneBuffer()
     let owner: Int
     var generation = 0
-    var confirming = false
     var playing = false
     fileprivate let sampleRate: Double
     private var lastRestart: ContinuousClock.Instant?

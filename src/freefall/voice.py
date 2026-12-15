@@ -231,20 +231,23 @@ class VoiceLoop:
             return False
         print(
             "[approval] Check the top center of your main display. If the task is correct, "
-            "press both Shift keys together and release within 12 seconds. Speech cancels.",
+            "hold left Shift, add right Shift, then release both Shift keys within 12 seconds. Speech cancels.",
             flush=True,
         )
         self.awaiting_approval = True
         try:
             accepted = await self.client.call(
-                "voice.confirm", {"generation": generation, "text": text}, timeout=14
+                "voice.confirm", {"generation": generation, "text": text, "details": True}, timeout=14
             )
         except TimeoutError:
             accepted = False
         finally:
             self.awaiting_approval = False
-        approved = accepted is True and generation == self.generation
-        print("[approval] Approved." if approved else "[approval] Cancelled or expired.", flush=True)
+        approved = (accepted is True or accepted == "approved") and generation == self.generation
+        reason = "Cancelled or expired."
+        if isinstance(accepted, str) and accepted != "approved":
+            reason = display_text(accepted)
+        print("[approval] Approved." if approved else f"[approval] {reason}", flush=True)
         return approved
 
     async def command(self, goal, generation):
