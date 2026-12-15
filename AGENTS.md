@@ -6,7 +6,7 @@ This file captures the architectural invariants, engineering trade-offs, and wor
 
 ## 1. Project Goals & Engineering Philosophy
 
-* **Open-Source Showcase First:** `freefall` demonstrates what is possible 100% locally on macOS / Apple Silicon with open-weight models. Prioritize **clarity, readability, and clean seams** over premature micro-optimization.
+* **Open-Source Showcase First:** `freefall` demonstrates what is possible 100% locally on macOS / Apple Silicon with open-weight models. The long-term goal is to match Skydive’s desktop workflows on macOS and demonstrate additional capabilities through local inference and native Mac APIs. Track parity and differences with dated references and reproducible workflows. Prioritize **clarity, readability, and clean seams** over premature micro-optimization.
 * **Beginner-Friendly macOS Layer:** Keep the native Swift sidecar (`core/`) small, well-commented, and buildable with `swift build`—no Xcode GUI project required.
 * **Incremental Vertical Slices:** Every milestone must leave the repository in a functional, demoable state. Avoid building large speculative abstractions before they are exercised end-to-end.
 * **Living Documentation:** When a phase ships or an architectural assumption changes (e.g., IPC schema, model backend, CLI commands), update `README.md` and `AGENTS.md` in the same commit or PR.
@@ -86,7 +86,7 @@ Unless profiling demonstrates a concrete bottleneck, keep these simple:
 
 ## 4. Local Development & Toolchain
 
-* **Target Dev Machine:** Apple Silicon (M5 Pro, 48 GB unified memory, macOS 27+, Swift 6.4+).
+* **Hardware target:** M5 Pro and higher-end Apple Silicon Macs. Use the M5 Pro with 48 GB unified memory, macOS 27+, and Swift 6.4+ as the current development and test baseline. Keep tested configurations and verified hardware requirements separate in the README. Record the model profile, disk usage, peak unified memory, and whether voice was enabled when measuring hardware needs.
 * **Python:** Managed with `uv`, pinned to **Python 3.12** (`.python-version`) to ensure clean MLX/audio wheel compatibility (avoid bleeding-edge Python 3.15+):
   * Sync: `uv sync`
   * Run CLI: `uv run freefall <command>` (`doctor`, `daemon`, `inspect`, `annotate`, `act`, `safety`, `coach`, `run`, `voice`)
@@ -106,6 +106,6 @@ Unless profiling demonstrates a concrete bottleneck, keep these simple:
 
 1. **Phase 1:** `freefall-core` Swift sidecar + Python UDS client + CLI (`inspect`, `annotate`, `act`) + Yield/Stop verification.
 2. **Phase 2:** Swappable `mlx-vlm` Brain (`MODEL_PROFILES` + `0–1000` adapter) + zero-VLM fast-path + `coach` mode (AX-snapped annotations) + `run` mode (autonomous loop + batching + 3-layer guardrails).
-3. **Phase 3:** Isolated voice worker (`freefall voice`) leading with decoupled `VAD + Whisper + VLM + Kokoro` + ~220 ms speech-onset screenshot/AX prefetch + barge-in (and optional omni evaluation).
-4. **Phase 4:** OSS release polish (setup guide, privacy presets, benchmarks, demos).
+3. **Phase 3:** Isolated voice worker (`freefall voice`) with decoupled `VAD + Whisper + VLM + Kokoro`, ~220 ms speech-onset screenshot/AX prefetch, and barge-in. Verify actual audible cutoff, physical approval, target changes during review, and Yield/Stop on real hardware. Use a disposable document for any live action checks.
+4. **Phase 4:** Reproduce and record the offline Notes showcase from a fresh source checkout using the `fast` profile. Lead with voice coaching and interruption, then show one physically approved Notes edit and verify its result. Benchmark a small set of verified tasks and report approval wait separately from system latency. Use observed failures to prioritize screen freshness, Accessibility grounding, or OCR. Document hardware needs, permissions, signing, and what privacy presets exclude. Review the README differentiators at each milestone and after material changes in peer projects. Link any direct comparisons to dated evidence.
 5. **Phase 5:** Open-source project landing page.
