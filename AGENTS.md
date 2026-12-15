@@ -71,7 +71,11 @@ Unless profiling demonstrates a concrete bottleneck, keep these simple:
 ## 4. Local Development & Toolchain
 
 * **Target Dev Machine:** Apple Silicon (M5 Pro, 48 GB unified memory, macOS 27+, Swift 6.4+).
-* **Python:** Managed with `uv`, pinned to **Python 3.12 or 3.13** (avoid bleeding-edge Python 3.15+ until MLX/audio wheels catch up).
+* **Python:** Managed with `uv`, pinned to **Python 3.12** (`.python-version`) to ensure clean MLX/audio wheel compatibility (avoid bleeding-edge Python 3.15+):
+  * Sync: `uv sync`
+  * Run CLI: `uv run freefall <command>` (`doctor`, `daemon`, `inspect`, `annotate`, `act`, `safety`)
+  * Test: `uv run pytest -v`
+  * **AsyncIO UDS Buffer Note:** Always pass a large `limit` (16 MiB in `src/freefall/client.py`) to `asyncio.open_unix_connection` so base64-encoded JPEG frames (~100–250 KB) never hit asyncio's 64 KiB default line limit.
 * **Swift:** Standard Swift Package Manager in `core/` (split into `FreefallCoreLib`, executable `freefall-core`, and `FreefallCoreTests`; zero external dependencies):
   * Build: `swift build --package-path core` (outputs `core/.build/debug/freefall-core`)
   * Test: `swift test --package-path core`
