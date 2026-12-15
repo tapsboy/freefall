@@ -170,6 +170,14 @@ Every phase is scoped to leave `freefall` as a working, demoable tool:
 
 ---
 
+## Contributing & Security
+
+* **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for local setup, tests, and architectural invariants.
+* **Security & Safety:** See [SECURITY.md](SECURITY.md) for our local-first safety model and how to report vulnerabilities privately.
+* **Community:** All participants are expected to follow our [Code of Conduct](CODE_OF_CONDUCT.md).
+
+---
+
 ## License
 
-TBD (will be released under a permissive open-source license when made public).
+`freefall` is released under the [MIT License](LICENSE).
