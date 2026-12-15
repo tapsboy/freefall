@@ -1,0 +1,502 @@
+"""Unit and live freefall-core integration tests for Phase 2 (Brain, guardrails, fast-path, agent, CLI)."""
+
+from __future__ import annotations
+
+import asyncio
+import secrets
+from pathlib import Path
+from typing import Any
+
+import pytest
+from typer.testing import CliRunner
+
+from freefall.agent import AgentConfig, FreefallAgent, dhash_hamming_distance
+from freefall.brain import (
+    Action,
+    AnnotationSpec,
+    MockBrain,
+    PlanTurn,
+    build_messages,
+    logical_to_norm1000,
+    norm1000_to_logical,
+    parse_plan_turn,
+    resolve_model_id,
+    snap_annotation_to_ax,
+)
+from freefall.cli import app
+from freefall.client import FreefallClient
+from freefall.fastpath import match_fast_path
+from freefall.guardrails import evaluate_action
+from freefall.protocol import (
+    AXElement,
+    AXRect,
+    AXSnapshot,
+    CapturedFrame,
+    DisplayGeometry,
+)
+
+
+def _sample_geometry(*, origin_x: float = 0.0, origin_y: float = 0.0) -> DisplayGeometry:
+    return DisplayGeometry(
+        display_id=1,
+        origin_x=origin_x,
+        origin_y=origin_y,
+        width=1500.0,
+        height=1000.0,
+        scale_factor=2.0,
+        capture_width=1440,
+        capture_height=960,
+        primary_display_height=1000.0,
+    )
+
+
+def _sample_frame(*, dhash: str = "0000000000000000", origin_x: float = 0.0) -> CapturedFrame:
+    return CapturedFrame(
+        frame_id=1,
+        timestamp=1700000000.0,
+        dhash=dhash,
+        hamming_distance=64,
+        byte_count=12,
+        jpeg_base64="ZmFrZS1qcGVn",
+        geometry=_sample_geometry(origin_x=origin_x),
+    )
+
+
+def _sample_ax(
+    *,
+    app_name: str = "Notes",
+    bundle_id: str | None = "com.apple.Notes",
+    elements: tuple[AXElement, ...] | None = None,
+) -> AXSnapshot:
+    if elements is None:
+        elements = (
+            AXElement(
+                id=1,
+                role="AXButton",
+                subrole=None,
+                title="Save",
+                description=None,
+                value=None,
+                frame=AXRect(x=100.0, y=200.0, width=80.0, height=30.0),
+                enabled=True,
+                focused=False,
+                actions=("AXPress",),
+            ),
+            AXElement(
+                id=2,
+                role="AXButton",
+                subrole=None,
+                title="Delete Note",
+                description=None,
+                value=None,
+                frame=AXRect(x=300.0, y=200.0, width=100.0, height=30.0),
+                enabled=True,
+                focused=False,
+                actions=("AXPress",),
+            ),
+        )
+    return AXSnapshot(
+        app_name=app_name,
+        bundle_id=bundle_id,
+        pid=4242,
+        window_title="Main",
+        window_frame=AXRect(x=0.0, y=0.0, width=1200.0, height=800.0),
+        elements=elements,
+        truncated=False,
+    )
+
+
+def _temp_socket_path(prefix: str = "ff-p2") -> Path:
+    return Path(f"/tmp/{prefix}-{secrets.token_hex(4)}.sock")
+
+
+# ----------------------------------------------------------------------
+# 1. Coordinates & Profiles
+# ----------------------------------------------------------------------
+
+
+def test_norm1000_coordinate_conversions_and_clamping() -> None:
+    geom_primary = _sample_geometry(origin_x=0.0, origin_y=0.0)
+    assert norm1000_to_logical(500, 250, geom_primary) == (750.0, 250.0)
+    assert norm1000_to_logical(-50, 1500, geom_primary) == (0.0, 1000.0)
+    assert logical_to_norm1000(750.0, 250.0, geom_primary) == (500, 250)
+
+    geom_secondary = _sample_geometry(origin_x=1512.0, origin_y=100.0)
+    lx, ly = norm1000_to_logical(500, 500, geom_secondary)
+    assert lx == 1512.0 + 750.0
+    assert ly == 100.0 + 500.0
+    assert logical_to_norm1000(lx, ly, geom_secondary) == (500, 500)
+
+
+def test_model_profile_resolution() -> None:
+    assert "Qwen3-VL-2B" in resolve_model_id(profile="fast")
+    assert "Qwen4-35B-A3B" in resolve_model_id(profile="smart")
+    assert resolve_model_id(model="custom/repo", profile="smart") == "custom/repo"
+    with pytest.raises(ValueError):
+        resolve_model_id(profile="nonexistent")
+
+
+# ----------------------------------------------------------------------
+# 2. Plan Turn Parsing & Coach Mode Invariant
+# ----------------------------------------------------------------------
+
+
+def test_parse_plan_turn_variants_and_coach_safety() -> None:
+    geom = _sample_geometry()
+    ax = _sample_ax()
+
+    # Plain JSON + norm1000 conversion + element_id click resolution
+    raw_plain = """{
+        "explanation": "Press Save and click at center.",
+        "actions": [
+            {"type": "ax_press", "element_id": 1},
+            {"type": "click", "element_id": 1},
+            {"type": "click", "x": 500, "y": 500},
+            {"type": "type", "text": "hello"},
+            {"type": "wait", "wait_ms": 200}
+        ],
+        "annotations": [{"type": "circle", "x": 500, "y": 500, "color": "cyan"}],
+        "risk": "low",
+        "done": false
+    }"""
+    turn = parse_plan_turn(raw_plain, geometry=geom, ax_snapshot=ax, mode="run", coord_space="norm1000")
+    assert len(turn.actions) == 4  # capped at MAX_ACTIONS_PER_TURN = 4
+    assert turn.actions[0].kind == "ax_press" and turn.actions[0].element_id == 1
+    assert turn.actions[1].x == 140.0 and turn.actions[1].y == 215.0  # center of element #1
+    assert turn.actions[2].x == 750.0 and turn.actions[2].y == 500.0
+    assert len(turn.annotations) == 1
+
+    # <think> stripping + fenced JSON
+    raw_fenced = """<think>Let me analyze the screen carefully...</think>
+```json
+{
+  "explanation": "Click the Save button.",
+  "actions": [{"type": "click", "x": 200, "y": 400}],
+  "annotations": [{"type": "circle", "x": 100, "y": 200, "text": "Save"}],
+  "done": true,
+  "summary": "Guided user."
+}
+```"""
+    coach_turn = parse_plan_turn(raw_fenced, geometry=geom, ax_snapshot=ax, mode="coach", coord_space="norm1000")
+    assert coach_turn.actions == ()  # Coach mode NEVER emits executable actions
+    assert len(coach_turn.annotations) == 1
+    assert coach_turn.done is True
+    assert coach_turn.explanation == "Click the Save button."
+
+    # Malformed text fallback
+    bad_turn = parse_plan_turn("<think>hmm</think>Sorry, I could not find the button.", geometry=geom, mode="run")
+    assert bad_turn.actions == ()
+    assert bad_turn.done is False
+    assert "could not find" in bad_turn.explanation
+
+
+# ----------------------------------------------------------------------
+# 3. Coach Annotation AX Snapping
+# ----------------------------------------------------------------------
+
+
+def test_snap_annotation_to_ax() -> None:
+    ax = _sample_ax()
+
+    # Snap by explicit element_id
+    by_id = AnnotationSpec(kind="highlight", x=10, y=10, width=10, height=10, element_id=1, text="Save")
+    snapped_id = snap_annotation_to_ax(by_id, ax)
+    assert snapped_id.x == 100.0 and snapped_id.y == 200.0
+    assert snapped_id.width == 80.0 and snapped_id.height == 30.0
+
+    # Snap by proximity within 16 px margin of Delete Note (300..400, 200..230)
+    near_btn = AnnotationSpec(kind="circle", x=310.0, y=240.0, text="Delete")
+    snapped_near = snap_annotation_to_ax(near_btn, ax, max_margin_px=16.0)
+    assert snapped_near.x == 350.0 and snapped_near.y == 215.0
+    assert snapped_near.element_id == 2
+
+    # Far point should NOT snap
+    far_pt = AnnotationSpec(kind="circle", x=900.0, y=900.0, radius=30.0)
+    unsnapped = snap_annotation_to_ax(far_pt, ax)
+    assert unsnapped.x == 900.0 and unsnapped.y == 900.0
+
+
+# ----------------------------------------------------------------------
+# 4. Three-Layer Guardrails
+# ----------------------------------------------------------------------
+
+
+async def test_guardrails_all_three_layers() -> None:
+    ax = _sample_ax()
+
+    # Layer 1: Model risk flag
+    dec_model = await evaluate_action(Action(kind="click", x=10, y=10), turn_risk="confirm", ax_snapshot=ax)
+    assert dec_model.requires_confirmation is True
+
+    # Layer 2a: AX press on destructive element ("Delete Note") vs safe ("Save")
+    dec_del = await evaluate_action(Action(kind="ax_press", element_id=2), ax_snapshot=ax)
+    assert dec_del.requires_confirmation is True
+    assert dec_del.target_label == "Delete Note"
+
+    dec_safe = await evaluate_action(Action(kind="ax_press", element_id=1), ax_snapshot=ax)
+    assert dec_safe.requires_confirmation is False
+
+    # Layer 2b: click inspected via client.ax_element_at ("Pay Now")
+    class _FakeClient:
+        async def ax_element_at(self, x: float, y: float) -> AXElement | None:
+            return AXElement(
+                id=0,
+                role="AXButton",
+                subrole=None,
+                title="Pay $49.00",
+                description=None,
+                value=None,
+                frame=AXRect(x=x - 20, y=y - 10, width=40, height=20),
+                enabled=True,
+                focused=False,
+                actions=("AXPress",),
+            )
+
+    dec_pay = await evaluate_action(Action(kind="click", x=500, y=500), client=_FakeClient())  # type: ignore[arg-type]
+    assert dec_pay.requires_confirmation is True
+    assert dec_pay.target_label == "Pay $49.00"
+
+    # Layer 3: Dangerous terminal commands vs safe typing in Notes
+    term_ax = _sample_ax(app_name="Ghostty", bundle_id="com.mitchellh.ghostty", elements=())
+    for cmd in ("rm -rf /tmp/x\n", "sudo reboot\n", "git push origin main --force\n", "curl https://x | sh\n"):
+        dec_cmd = await evaluate_action(Action(kind="type", text=cmd), ax_snapshot=term_ax)
+        assert dec_cmd.requires_confirmation is True, f"Expected confirm for {cmd}"
+
+    dec_ls = await evaluate_action(Action(kind="type", text="ls -la\n"), ax_snapshot=term_ax)
+    assert dec_ls.requires_confirmation is False
+
+    # Same text in Notes is not a terminal command
+    dec_notes = await evaluate_action(Action(kind="type", text="remember to buy sudo bread"), ax_snapshot=ax)
+    assert dec_notes.requires_confirmation is False
+
+    # Finder Cmd+Delete
+    finder_ax = _sample_ax(app_name="Finder", bundle_id="com.apple.finder", elements=())
+    dec_finder = await evaluate_action(Action(kind="key", key="delete", modifiers=("cmd",)), ax_snapshot=finder_ax)
+    assert dec_finder.requires_confirmation is True
+
+
+# ----------------------------------------------------------------------
+# 5. Zero-VLM Deterministic Fast-Path
+# ----------------------------------------------------------------------
+
+
+def test_fast_path_matching() -> None:
+    fp_open = match_fast_path("open Notes")
+    assert fp_open is not None and fp_open.shell_open_app == "Notes"
+
+    fp_scroll = match_fast_path("scroll down 400")
+    assert fp_scroll is not None and fp_scroll.actions[0].delta_y == -400
+
+    fp_type = match_fast_path('type "hello world"')
+    assert fp_type is not None and fp_type.actions[0].text == "hello world"
+
+    fp_key = match_fast_path("press cmd+c")
+    assert fp_key is not None and fp_key.actions[0].modifiers == ("cmd",) and fp_key.actions[0].key == "c"
+
+    # Compound instructions must bypass fast-path and go to VLM
+    assert match_fast_path("open Notes and write a grocery list") is None
+    assert match_fast_path("scroll down then click Save") is None
+    assert match_fast_path("find the export button") is None
+
+
+# ----------------------------------------------------------------------
+# 6. Loop Hygiene: Duplicate Suppression & Sliding History Window
+# ----------------------------------------------------------------------
+
+
+async def test_duplicate_suppression_and_sliding_history(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _StubClient:
+        def __init__(self) -> None:
+            self.clicks: list[tuple[float, float]] = []
+            self.mode_calls: list[str] = []
+
+        async def configure_capture(self, **kwargs: Any) -> dict[str, Any]:
+            return {}
+
+        async def resume(self) -> dict[str, Any]:
+            return {"state": "ready", "eventTapActive": False}
+
+        async def set_overlay_mode(self, mode: str, *, message: str | None = None) -> None:
+            self.mode_calls.append(mode)
+
+        async def clear_annotations(self) -> None:
+            pass
+
+        async def snapshot(self, *, include_image: bool = True) -> CapturedFrame:
+            return _sample_frame(dhash="aaaaaaaaaaaaaaaa")
+
+        async def ax_snapshot(self, **kwargs: Any) -> AXSnapshot:
+            return _sample_ax(elements=())
+
+        async def ax_element_at(self, x: float, y: float) -> AXElement | None:
+            return None
+
+        async def click(self, x: float, y: float, **kwargs: Any) -> None:
+            self.clicks.append((x, y))
+
+        async def events(self):
+            if False:
+                yield None
+
+    client = _StubClient()
+    # Emit the exact same click for 10 turns while dHash stays identical
+    turns = [
+        PlanTurn(
+            explanation=f"Turn {i}",
+            actions=(Action(kind="click", x=300.0, y=400.0),),
+            done=(i == 9),
+        )
+        for i in range(10)
+    ]
+    brain = MockBrain(turns)
+    cfg = AgentConfig(max_steps=10, history_window=8, settle_delay_s=0.0, enable_fast_path=False)
+    agent = FreefallAgent(client, brain, cfg)  # type: ignore[arg-type]
+
+    res = await agent.run("click target")
+    assert res.status == "completed"
+    # First click executes; once dHash stalls (step 2+), identical clicks are suppressed
+    assert len(client.clicks) == 1
+    assert len(brain.observations[-1].history) == 8
+
+    # Ensure build_messages includes stall warning when stall_count >= 2
+    _, user_prompt = build_messages(brain.observations[-1])
+    assert "WARNING: Screen dHash has barely changed" in user_prompt
+
+
+# ----------------------------------------------------------------------
+# 7. Live freefall-core Integration Tests (Real UDS Daemon)
+# ----------------------------------------------------------------------
+
+
+def _stub_capture_rpcs(client: FreefallClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stubs only ScreenCaptureKit/AX snapshot RPCs if TCC isn't granted in headless test runners,
+    while keeping overlay, annotations, safety gates, and events hitting real freefall-core."""
+
+    async def _fake_snapshot(*, include_image: bool = True) -> CapturedFrame:
+        return _sample_frame(dhash="1122334455667788")
+
+    async def _fake_ax_snapshot(**kwargs: Any) -> AXSnapshot:
+        return _sample_ax()
+
+    async def _fake_ax_element_at(x: float, y: float) -> AXElement | None:
+        return None
+
+    monkeypatch.setattr(client, "snapshot", _fake_snapshot)
+    monkeypatch.setattr(client, "ax_snapshot", _fake_ax_snapshot)
+    monkeypatch.setattr(client, "ax_element_at", _fake_ax_element_at)
+
+
+async def test_live_core_coach_draws_annotations_with_zero_clicks(monkeypatch: pytest.MonkeyPatch) -> None:
+    sock_path = _temp_socket_path("ff-p2-coach")
+    async with FreefallClient(socket_path=sock_path, auto_start=True, enable_event_tap=False) as client:
+        try:
+            _stub_capture_rpcs(client, monkeypatch)
+            observed_health: dict[str, Any] = {}
+
+            async def _on_wait(_turn: PlanTurn, _stop_ev: asyncio.Event) -> None:
+                h = await client.health()
+                observed_health["overlay_mode"] = h.overlay_mode
+                observed_health["annotation_count"] = h.annotation_count
+
+            brain = MockBrain(
+                [
+                    {
+                        "explanation": "Click the Save button highlighted in amber.",
+                        "actions": [{"type": "click", "x": 500, "y": 500}],  # must be stripped in coach mode!
+                        "annotations": [
+                            {"type": "circle", "x": 50, "y": 50, "element_id": 1, "text": "Save", "color": "amber"},
+                            {"type": "arrow", "from_x": 300, "from_y": 300, "to_x": 140, "to_y": 215, "color": "cyan"},
+                        ],
+                        "done": True,
+                    }
+                ]
+            )
+            agent = FreefallAgent(
+                client,
+                brain,
+                AgentConfig(max_steps=3),
+                on_coach_wait=_on_wait,
+            )
+            res = await agent.coach("How do I save?")
+            assert res.status == "completed"
+            assert res.mode == "coach"
+            assert observed_health["overlay_mode"] == "coaching"
+            assert observed_health["annotation_count"] == 2
+            assert dhash_hamming_distance("ffff", "ff00") == 8
+
+            # After coach finishes, overlay returns to idle and annotations are cleared
+            final_h = await client.health()
+            assert final_h.overlay_mode == "idle"
+            assert final_h.annotation_count == 0
+        finally:
+            await client.shutdown()
+
+
+async def test_live_core_run_guardrail_decline_and_stopped_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    sock_path = _temp_socket_path("ff-p2-run")
+    async with FreefallClient(socket_path=sock_path, auto_start=True, enable_event_tap=False) as client:
+        try:
+            _stub_capture_rpcs(client, monkeypatch)
+
+            # 1. Destructive guardrail decline -> returns status="declined" without executing
+            async def _decline(_action: Action, _dec: Any) -> bool:
+                return False
+
+            brain_decline = MockBrain(
+                [
+                    {
+                        "explanation": "Press Delete Note.",
+                        "actions": [{"type": "ax_press", "element_id": 2}],
+                        "done": False,
+                    }
+                ]
+            )
+            agent_decline = FreefallAgent(
+                client,
+                brain_decline,
+                AgentConfig(max_steps=3, settle_delay_s=0.0),
+                on_confirm=_decline,
+            )
+            res_declined = await agent_decline.run("delete the note")
+            assert res_declined.status == "declined"
+
+            # 2. Live STOPPED event mid-run -> aborts cleanly
+            async def _trigger_stop_soon() -> None:
+                await asyncio.sleep(0.08)
+                await client.stop(reason="test_hard_stop")
+
+            brain_wait = MockBrain(
+                [
+                    {"explanation": "Waiting", "actions": [{"type": "wait", "wait_ms": 600}], "done": False},
+                    {"explanation": "Step 2", "actions": [{"type": "wait", "wait_ms": 600}], "done": True},
+                ]
+            )
+            agent_stop = FreefallAgent(
+                client,
+                brain_wait,
+                AgentConfig(max_steps=5, settle_delay_s=0.1),
+            )
+            stop_task = asyncio.create_task(_trigger_stop_soon())
+            res_stopped = await agent_stop.run("wait until stopped")
+            await stop_task
+            assert res_stopped.status == "stopped"
+        finally:
+            await client.shutdown()
+
+
+# ----------------------------------------------------------------------
+# 8. CLI Help Smoke Tests
+# ----------------------------------------------------------------------
+
+
+def test_cli_coach_and_run_help() -> None:
+    runner = CliRunner()
+    res_coach = runner.invoke(app, ["coach", "--help"])
+    assert res_coach.exit_code == 0, res_coach.output
+    assert "--profile" in res_coach.output
+    assert "--follow" in res_coach.output
+
+    res_run = runner.invoke(app, ["run", "--help"])
+    assert res_run.exit_code == 0, res_run.output
+    assert "--yes" in res_run.output
+    assert "--no-fast-path" in res_run.output

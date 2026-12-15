@@ -8,7 +8,7 @@
   <strong>A local-first, open-weights real-time desktop agent for macOS (Apple Silicon), inspired by OpenAI Skydive.</strong>
 </p>
 
-> **Project Status:** Phase 1 complete (`freefall-core` Swift sidecar + Python UDS client & CLI built and verified). Next up: Phase 2 (Open-Weights Vision Agent — `coach` & `run` modes). Docs and diagrams evolve as each phase ships.
+> **Project Status:** Phase 2 complete (`mlx-vlm` Brain, `coach` & `run` modes, 3-layer guardrails, and zero-VLM fast-path). Next up: Phase 3 (Isolated Full-Duplex Voice & Barge-In). Docs and diagrams evolve as each phase ships.
 
 ---
 
@@ -115,35 +115,48 @@ freefall/
 ├── src/freefall/                    # Python orchestrator
 │   ├── protocol.py                  # Typed dataclasses & RPC error helpers
 │   ├── client.py                    # Async UDS client & auto-launcher for freefall-core
-│   ├── cli.py                       # CLI: doctor, daemon, inspect, annotate, act, safety
-│   ├── brain/                       # (Phase 2) Pluggable open-weight model backends
-│   ├── agent.py                     # (Phase 2) Perceive -> Plan -> Guardrail -> Act/Annotate loop
+│   ├── brain/                       # Pluggable open-weight VLM backends & 0-1000 norm coords
+│   │   ├── base.py                  # Brain protocol, MODEL_PROFILES, turn parser, AX snap
+│   │   ├── prompts.py               # Grounded Coach & Run system/user prompt builders
+│   │   ├── mlx_vlm.py               # Single-thread Apple Silicon MLX VLM backend
+│   │   └── mock.py                  # Deterministic offline MockBrain for tests
+│   ├── guardrails.py                # 3-layer destructive checks (model risk + AX + terminal)
+│   ├── fastpath.py                  # Zero-VLM deterministic fast-path (open/scroll/type/press)
+│   ├── agent.py                     # Perceive -> Plan/Batch -> Guardrail -> Act/Annotate loop
+│   ├── cli.py                       # CLI: doctor, daemon, inspect, annotate, act, safety, coach, run
 │   └── voice.py                     # (Phase 3) Isolated voice pipeline + barge-in
 └── tests/
-    └── test_client_and_cli.py       # Python unit + live UDS integration + CLI tests
+    ├── test_client_and_cli.py       # Python unit + live UDS integration + CLI tests
+    └── test_phase2_agent.py         # Brain, guardrails, fast-path, and agent integration tests
 ```
 
 ---
 
-## Quick Start (Phase 1)
+## Quick Start
 
 ```bash
 # 1. Build the native macOS sidecar (no Xcode GUI required)
 swift build --package-path core
 
-# 2. Create the Python 3.12 environment with uv
+# 2. Create the Python 3.12 environment with uv (includes mlx-vlm)
 uv sync
 
 # 3. Check sidecar health & macOS TCC permissions
 uv run freefall doctor
 
-# 4. Draw a live annotation on your desktop (auto-clears after 3s)
+# 4. Coach Mode: live visual guidance without touching your mouse
+uv run freefall coach "How do I export this as a PDF?"
+uv run freefall coach "Walk me through these settings" --follow --profile smart
+
+# 5. Autonomous Mode: open-weights local desktop control
+uv run freefall run "open Notes"                          # zero-VLM fast-path
+uv run freefall run "open Notes and write a grocery list" # default fast profile (Qwen3-VL-2B)
+uv run freefall run "organize my open tabs" --profile smart # Qwen4-35B-A3B-4bit (48GB+ Macs)
+uv run freefall run "check downloads" --model mlx-community/UI-TARS-1.5-7B-4bit
+
+# 6. Low-level primitives & safety verification
 uv run freefall annotate circle 600 400 --radius 55 --text "Hello freefall!" --ttl 3000
-
-# 5. Test two-state human takeover (move mouse -> Yield, double-Esc -> Hard Stop)
 uv run freefall safety watch
-
-# 6. Capture a HUD-excluded screenshot + pruned AXUIElement tree of the frontmost app
 uv run freefall inspect --save /tmp/freefall-screen.jpg
 
 # 7. Run Swift & Python test suites
@@ -160,10 +173,10 @@ Every phase is scoped to leave `freefall` as a working, demoable tool:
 * [x] **Phase 1 — Native Engine & Safety (`freefall-core` + CLI)**
   * [x] **1a:** Swift sidecar (`freefall-core`) with `ScreenCaptureKit` capture, `dHash`, `AXUIElement` snapshot/`AXPress`, tagged `CGEvent` injection, `CGEventTap` **Yield** (mouse) / **Hard Stop** (double-`Esc`), transparent `NSWindow` HUD with drawing primitives, and unit + live UDS tests.
   * [x] **1b:** Python async UDS client (`FreefallClient`) + CLI (`doctor`, `daemon`, `inspect`, `annotate`, `act`, `safety`) + unit & live IPC tests.
-* [ ] **Phase 2 — Open-Weights Vision Agent (`coach` & `run` modes)**
-  * Pluggable `Brain` backend (`mlx-vlm` with fast open GUI VLMs such as `Qwen3-VL` / `UI-TARS`), multi-action batching, and destructive-action confirmation gates.
-  * **Coach Mode** (`freefall coach "..."`): live on-screen annotations with zero mouse/keyboard control.
-  * **Autonomous Mode** (`freefall run "..."`): full perceive → ground → act → verify loop.
+* [x] **Phase 2 — Open-Weights Vision Agent (`coach` & `run` modes)**
+  * Pluggable `Brain` backend (`mlx-vlm` with presets `fast`: `Qwen3-VL-2B`, `balanced`: `Qwen3-VL-4B`, `smart`: `Qwen4-35B-A3B`, `gui`: `UI-TARS-1.5-7B`), multi-action batching, zero-VLM deterministic fast-path, duplicate-action suppression, and 3-layer destructive-action confirmation gates.
+  * **Coach Mode** (`freefall coach "..."`): live AX-snapped on-screen annotations with zero mouse/keyboard control (plus `--follow` step-by-step tracking).
+  * **Autonomous Mode** (`freefall run "..."`): full perceive → ground → guardrail → act → verify loop with live Yield/Stop handling.
 * [ ] **Phase 3 — Full-Duplex Voice & Barge-In (`freefall voice`)**
   * Isolated voice worker (keeping audio off the MLX GPU stream) with sub-200ms barge-in, plus evaluation of native omni models (e.g., `Qwen3-Omni-30B-A3B`) vs. decoupled `VAD + Whisper + Kokoro`.
 * [ ] **Phase 4 — Open-Source Polish & Benchmarks**
